@@ -24,14 +24,6 @@ JOB_ID_RE='^j[0-9TZ]+-[0-9a-f]{4}$'
 
 _ask_job_dir() { printf '%s/jobs/%s' "$(relay_state_dir)" "$1"; }
 
-# Escritura atómica (tmp + mv en el mismo directorio).
-write_atomic() { # <archivo> ← stdin
-  local f=$1 tmp
-  tmp="$(dirname "$f")/.tmp-$$-$RANDOM"
-  cat >"$tmp"
-  mv "$tmp" "$f"
-}
-
 ask_pending_file() { printf '%s/ask.json' "$(_ask_job_dir "$1")"; }
 
 ask_next_id() { # <job_id>

@@ -1,6 +1,6 @@
 # relay — Documento de diseño
 
-> Estado: v0.5 · 2026-12-18 · F0, F1 y F2 completadas; tickets multi-repo (el agente decide qué repos toca) — ver §9 y §19
+> Estado: v0.6 · 2026-12-18 · F0–F3 completadas; F4 (cambio de máquina con handover y WIP) implementada, falta el E2E — ver §10.7–§11 y §19
 > Alcance: spec de implementación. Lo que acá no está definido no se implementa sin actualizar este documento.
 
 ## 1. Objetivo
@@ -86,6 +86,9 @@ relay/
 │   ├── config.sh        # machine/project/team conf
 │   ├── workspace.sh     # descubrimiento de workspace, repos, alias
 │   ├── git.sh           # ramas, WIP checkpoint/restore, worktrees
+│   ├── ticket.sh        # dónde vive un ticket en este nodo; checkpoint del ticket completo
+│   ├── handover.sh      # handover.md: pedido al agente, contexto, frontmatter, respaldo
+│   ├── local.sh         # agente y app en la máquina local (switch-*, resume)
 │   ├── hc.sh            # ÚNICO punto de contacto con hc / herdr-app
 │   ├── agents.sh        # carga y valida adaptadores; API común (start/resume/session/trust/answer)
 │   ├── gh.sh            # PRs, labels, comentarios, merge
@@ -189,14 +192,16 @@ flag CLI > `RELAY_*` env > project.conf > machine.conf > default.
 ├── locks/slot-<n>.lock
 ├── jobs/<jobid>/{status,result,terminal,agent,session_id,summary,repos,log}
 │   ├── ask.json · answer.json      # pregunta pendiente / respuesta en camino
-│   └── asks/<ask_id>.json          # historial: answered | window | timeout
+│   ├── asks/<ask_id>.json          # historial: answered | window | timeout
+│   └── switch.json                 # pedido de switch-local: requested|handover|checkpoint|done|failed
+├── handover/<T>.req · <T>.done     # pedido de handover en curso {owner, note} / fin (epoch)
 ├── notify/*.json                   # notificaciones para relay-bot (solo si hay Telegram)
 ├── spaces/<proyecto>            # id del space de herdr-app (solo en iris, lo escribe la Mac)
 ├── bot/{offset,msgmap.json}
 └── logs/relay.log
 ```
 
-**`.job`** (KEY=VALUE): `JOB_ID, TYPE, WORKSPACE, TICKET, BRANCH, AGENT, DOCS_URL, REPO_URLS (repo=url,repo=url…), ROUND, PR, RESUME_SESSION, CREATED_AT, ORIGIN (cli|bot|poll)`. Valores restringidos a `[A-Za-z0-9._:/@+=,~_-]`.
+**`.job`** (KEY=VALUE): `JOB_ID, TYPE, WORKSPACE, TICKET, BRANCH, AGENT, DOCS_URL, REPO_URLS (repo=url,repo=url…), ROUND, PR, RESUME_SESSION, RESTORE (1 = aplicar origin/relay-wip/<T>), CREATED_AT, ORIGIN (cli|bot|poll|resume)`. Valores restringidos a `[A-Za-z0-9._:/@+=,~_-]`.
 
 **Labels hc** de toda terminal de relay: `relay=1`, `relay.ticket`, `relay.job`, `relay.role` (`implement|resume|review|fix|followup|app`), `relay.workspace`, y `herdr.space=<id>` si el space existe. Permiten `hc events --label relay=1` y `hc ls` filtrado.
 
@@ -409,11 +414,18 @@ Tras `implement ok`: notificación "listo para probar". **No** abre PR.
 2. `hc exec --on iris relay-worker checkpoint <T>` → detiene la app remota, checkpoint WIP + push, cierra el agente, libera el slot.
 3. Local: restore WIP (§11), levanta la app (`hc run --bg --name app-<proyecto> -- <START_CMD>`) y abre `relay resume` en una tab nueva del space local.
 
+**Implementación (F4) de switch-remote:** valida todo antes de tocar nada (job remoto del ticket, ramas no divergidas vía `git_wip_check`). El agente local se ubica por label `relay.ticket` o, si no, por ser el único agente (`hc ls` → `agent`) cuyo `foreground.cwd` está dentro del workspace; `--terminal` / `--no-agent` lo resuelven a mano. El pedido de handover espera la marca de `relay pack-context --done` (tope `SWITCH_HANDOVER_TIMEOUT`, 600 s); si el agente está trabajando se espera `RELAY_SWITCH_GRACE` y se interrumpe (`hc interrupt`), si está en un diálogo se cierra con `esc`. Sin agente, o si no termina a tiempo, relay escribe un **handover de respaldo** (nota + estado objetivo de cada repo). Si quien corre el comando es el propio agente (`HC_TERMINAL_ID`), exige que ya haya hecho el handover y no se cierra a sí mismo. Después: cierra el agente, baja la app, `ticket_checkpoint` y encola `resume` con `RESTORE=1`.
+
+**Implementación (F4) de switch-local:** todo lo que toca la terminal remota lo hace su supervisor (un solo escritor, como en §10.4). La Mac valida sus repos (limpios, rama local no adelantada), escribe el pedido con `relay-worker switch-request` y consulta `switch-status` cada 3 s hasta `done` (tolera cortes; tope `SWITCH_TIMEOUT`, 900 s). El supervisor: cierra la pregunta pendiente si había, pide el handover (`owner: local`), cierra la terminal, `ticket_checkpoint`, baja `app-<ws>` y termina el job con resultado `switched`. Si no hay job remoto vivo, la Mac trae lo que esté en origin: re-ejecutar `switch-local` completa un cambio cortado.
+
 ### 10.9 `relay pack-context ["nota"]` — interno
-Junta insumos objetivos para la skill `relay-handover`: `git status`, `diff --stat` contra la base, últimos commits, preguntas abiertas, nota del humano. Escribe solo el frontmatter (`owner`, `updated_at`, `branch`, `base_sha`, `session_id`). La redacción la hace el agente.
+Junta insumos objetivos para la skill `relay-handover`: `git status`, `diff --stat` contra la base, últimos commits, preguntas abiertas, nota del humano. Escribe solo el frontmatter (`ticket`, `owner`, `updated_at`, `node`, `branch`, `session_id`, `heads` = `repo@sha` de los repos con trabajo). La redacción la hace el agente. Owner y nota salen del pedido de relay en curso (`handover/<T>.req`): no viajan por la línea de comandos del agente.
+
+`relay pack-context --done` verifica que "Immediate Next Steps" tenga contenido, **repone el frontmatter** (aunque el agente haya reescrito el archivo) y deja la marca `handover/<T>.done` que espera quien pidió el handover.
 
 ### 10.10 `relay resume [--agent <nombre>] [TICKET]` — Local o remoto
 Ticket inferido por la rama si no se pasa. Abre el agente con el prompt `resume` (spec, handover, answer; seguir desde *Immediate Next Steps*). Si `handover.owner` ≠ este nodo → advierte y pide `--force`.
+Local: tab nueva del space local de herdr-app (el de `folder` = raíz del workspace; se crea si falta), cwd = raíz del workspace, labels `relay.ticket` / `relay.role=resume`, sesión preasignada en `RELAY_SESSION_ID` y auto-trust breve. Remoto: `relay-worker resume-ticket` encola un `resume` con los datos del último job y retoma su sesión si el agente es el mismo.
 
 ### 10.11 `relay pr <TICKET> [--reviewer <alias>|--self]` — Local
 Un PR por cada repo con la rama del ticket en origin, con links cruzados entre ellos y a la spec. El review loop evalúa el ticket completo (todos sus PRs) contra la spec.
@@ -450,6 +462,14 @@ git push origin --delete relay-wip/<T>
 
 No se preserva staged vs unstaged; los ignorados no viajan (D3). Si el destino tiene cambios sin commitear en esa rama → abortar. `handover.md` lleva `owner: local|remote` para evitar trabajo divergente.
 
+**Implementación (F4):**
+- Se aplica a docs y a cada repo del ticket. En docs, `tickets/<T>` (con el handover) va como commit real `docs(<T>): handover → <destino>`; lo demás, como WIP.
+- La rama se publica si tiene commits sobre la base o si hay WIP (el WIP siempre se apoya en `origin/<rama>`). Un repo intacto no se publica.
+- Antes de modificar nada se validan todos los repos: rama correcta, sin divergencia con origin, y no "atrasada con cambios" (habría que integrar primero).
+- El commit WIP va con `--no-verify` y sin firma. Si su push falla se deshace y los cambios quedan como estaban.
+- Restore: exige que el WIP salga exactamente de `origin/<rama>` y que el destino esté ahí y limpio; si no, aborta y sugiere `git cherry-pick -n origin/relay-wip/<T>`.
+- Un checkpoint con el árbol limpio borra un `relay-wip/<T>` viejo de origin, salvo que salga de la `origin/<rama>` actual (un reintento: se conserva).
+
 ## 12. Prompts (`templates/prompts/`)
 
 Todos empiezan con "Usá la skill `relay-protocol`" e incluyen `RELAY_TICKET`, `RELAY_JOB_ID`, `RELAY_NODE` y rutas absolutas a docs.
@@ -462,6 +482,9 @@ Todos empiezan con "Usá la skill `relay-protocol`" e incluyen `RELAY_TICKET`, `
 | `fix` | Skill `pr-resolve-comments` sobre el último review del PR #N. |
 | `followup` | Skill `followup-tickets` con los pendientes del PR #N. |
 | `park` | Nadie respondió: escribir `question.md`, commit WIP, `relay finish parked`. |
+| `handover` | Pausar, skill `relay-handover` (`pack-context` → handover.md → `pack-context --done`), no commitear ni seguir. |
+
+`resume` es uno solo para los dos nodos: `{{LAYOUT}}` describe el directorio del ticket (remoto) o el workspace (local) y `{{REASON}}` dice por qué se retoma (respuesta en answer.md, cambio de máquina con WIP aplicado, o `relay resume`).
 
 ## 13. Review loop post-PR
 
@@ -583,7 +606,7 @@ iris: 15 GB RAM, 4 cores. `MAX_WORKERS=2` por defecto; review y fix ocupan slot.
 |---|---|---|---|
 | V9 | Pre-confiar `<WORKSPACES_ROOT>` cubre los worktrees (Claude y Codex) | F2 | ⚠ En el E2E igual apareció un diálogo que auto-trust resolvió (`down enter`), sin registrar cuál. Desde v0.4 el log guarda el estado/mensaje del diálogo. Si es el de confianza: el adaptador pre-confía cada worktree antes de lanzar (`agent_trust_path`). |
 | V10 | `codex resume <id> "<prompt>"` interactivo con contexto | F3 | ✔ Mismo `rollout` con el prompt original y el de resume (SBX-2). |
-| V11 | `hc label` posterior hace visible una terminal oculta | F2 | relanzar con label al abrir el space |
+| V11 | `hc label` posterior hace visible una terminal oculta | F2 | relanzar con label al abrir el space · ⚠ F4: `hc ls --json` **no devuelve labels**, así que `set-space` nunca encontraba terminales que etiquetar. Corregido con `hc ls --label k=v` |
 | V12 | Elegir opción de `AskUserQuestion` con varias preguntas en un mismo diálogo | F3 | No probado: la skill pide una pregunta por diálogo. |
 | V13 | Codex interactivo con cwd fuera de un repo git (`.worktrees/<T>/`) | F2 | ✔ Funciona (E2E ACME-200 con Codex). |
 | V14 | ✔ Mitigado: el prompt declara el modo (`relay-ask`, sin UI nativa) y Codex usó `relay-ask` en 4/4 corridas. Antes: Codex mostró una pregunta nativa con opciones (`?` …) pero hc **no** la reportó como `blocked` y Codex siguió, resolviendo con la decisión ya registrada en git. No se sabe si esperó respuesta. | F3 | `relay-ask` sigue obligatorio para Codex; verificar en F3 cómo se comporta esa UI bajo hc. |
@@ -597,7 +620,7 @@ iris: 15 GB RAM, 4 cores. `MAX_WORKERS=2` por defecto; review y fix ocupan slot.
 | ~~F2~~ | ver fila siguiente | ✔ 2026-12-18 · 71 tests (fakes de hc/herdr-app/agente) + E2E real: ACME-200 en un proyecto real implementado por Claude en iris, visto en vivo en herdr-app, pregunta de negocio respondida desde la ventana, tests del proyecto 1163/1163, `relay finish ok` pusheó `feat/ACME-200` |
 | F2 | `lib/{queue,hc,agents}`, `relay-worker`, `dispatch`, `finish`, `view`, prompts, `relay-protocol`, auto-trust | Un ticket real se implementa en iris y se ve en vivo desde la Mac |
 | F3 | Preguntas (`AskUserQuestion` + `relay-ask`), `reply`, park/resume, `relay-bot` + systemd | Pregunta respondida en caliente desde Telegram y desde la Mac; timeout → parked → reply → resume con contexto · ✔ 2026-12-18 · 98 tests (fakes de hc, agente y API de Telegram) + E2E en sandbox (§19.2) |
-| F4 | `switch-remote/local`, `pack-context`, `relay-handover`, WIP | Ida y vuelta Mac↔iris sin perder cambios ni contexto |
+| F4 | `switch-remote/local`, `pack-context`, `relay-handover`, WIP | Ida y vuelta Mac↔iris sin perder cambios ni contexto · implementada 2026-12-18 · 108 tests (dos "máquinas" con hc falsos separados); E2E real pendiente |
 | F5 | `relay pr`, loop self, `adversarial-review`, `pr-resolve-comments`, `followup-tickets`, `merge()`, need-input | PR de prueba recorre LGTM, MINOR→tickets, MAJOR→need-input |
 | F6 | Modo other + `relay-poll.timer` | Review humano real dispara fix y merge |
 | F7 | Hardening: rotación de logs, `relay doctor`, docs de uso | — |

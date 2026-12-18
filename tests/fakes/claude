@@ -42,6 +42,43 @@ case ${FAKE_AGENT_MODE:-ok} in
     echo '{"state":"done"}' >"$T.status"
     exec sleep 300
     ;;
+  work) # commitea algo, deja trabajo sin commitear y espera; si le piden el handover, lo escribe
+    T=$FAKE_HC_DIR/terms/${FAKE_TERM:-${RELAY_TICKET,,}}
+    for r in ${FAKE_AGENT_REPOS:-acme-api}; do
+      (cd "$r" && echo "hecho" >done.txt && git add done.txt && git commit -q -m "feat($RELAY_TICKET): parte hecha")
+      echo "a medio hacer" >"$r/wip.txt"
+      echo "cambio stageado" >>"$r/README.md"
+      git -C "$r" add README.md
+      echo "cambio sin stagear" >>"$r/README.md"
+    done
+    echo '{"state":"idle"}' >"$T.status"
+    for _ in $(seq 300); do
+      grep -q 'relay-handover' "$T.sent" 2>/dev/null && break
+      sleep 0.2
+    done
+    if [[ -n ${FAKE_NO_HANDOVER:-} ]]; then exec sleep 300; fi
+    echo '{"state":"working"}' >"$T.status"
+    relay pack-context >"$FAKE_HC_DIR/pack.out"
+    h=acme-docs/tickets/$RELAY_TICKET/handover.md
+    python3 - "$h" <<'PY2'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+s = s.replace("<!-- pasos concretos y ordenados para quien sigue, empezando por el primero -->",
+              "1. Terminar wip.txt (handover del agente falso)")
+open(p, "w").write(s)
+PY2
+    relay pack-context --done >>"$FAKE_HC_DIR/pack.out" 2>&1
+    echo '{"state":"done"}' >"$T.status"
+    exec sleep 300
+    ;;
+  status) # registra lo que encuentra al retomar y cierra
+    for r in ${FAKE_AGENT_REPOS:-acme-api}; do
+      { echo "== $r"; git -C "$r" status --short; } >>"$FAKE_HC_DIR/agent.status"
+    done
+    cp "acme-docs/tickets/$RELAY_TICKET/handover.md" "$FAKE_HC_DIR/agent.handover" 2>/dev/null || true
+    relay finish ok "retomado"
+    ;;
   exit) exit 0 ;;
   hang) exec sleep 300 ;;
 esac

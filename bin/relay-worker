@@ -23,10 +23,14 @@ source "$RELAY_HOME/lib/config.sh"
 source "$RELAY_HOME/lib/workspace.sh"
 # shellcheck source=lib/git.sh
 source "$RELAY_HOME/lib/git.sh"
+# shellcheck source=lib/ticket.sh
+source "$RELAY_HOME/lib/ticket.sh"
 # shellcheck source=lib/gh.sh
 source "$RELAY_HOME/lib/gh.sh"
 # shellcheck source=lib/hc.sh
 source "$RELAY_HOME/lib/hc.sh"
+# shellcheck source=lib/handover.sh
+source "$RELAY_HOME/lib/handover.sh"
 # shellcheck source=lib/agents.sh
 source "$RELAY_HOME/lib/agents.sh"
 # shellcheck source=lib/queue.sh
@@ -58,6 +62,12 @@ relay-worker — cola y ejecución de jobs (nodo remoto)
                                 responde la pregunta del agente: en caliente si el job sigue
                                 vivo, o en frío (answer.md + job resume) si está estacionado
   asks [--workspace <ws>]       preguntas pendientes (TSV: ask_id ticket pregunta)
+  active <TICKET>               "running <id>" | "pending <id>" | nada
+  switch-request [--note <n>] <TICKET>
+                                pide pasar el ticket a la máquina local (handover + checkpoint)
+  switch-status <TICKET>        JSON con el avance del cambio de máquina
+  resume-ticket [--agent <a>] <TICKET>
+                                encola un resume con los datos del último job del ticket
 EOF
 }
 
@@ -195,9 +205,18 @@ job_execute() {
   done
   ((${#repos[@]})) || die "no hay ningún repo de código disponible para el ticket"
   job_log "$id" "directorio del ticket: $tdir (repos: ${repos[*]})"
+  ticket_locate "$t"
+  if [[ ${JOB[RESTORE]:-} == 1 ]]; then
+    # viene de otra máquina: aplicar lo que no estaba commiteado (origin/relay-wip/<T>)
+    local d res
+    while IFS= read -r d; do
+      res=$(git_wip_restore "$d" "$branch" "$t")
+      if [[ $res == restored ]]; then job_log "$id" "$(basename "$d"): WIP restaurado"; fi
+    done < <(ticket_dirs)
+  fi
 
   # 3. agente
-  local agent sid='' mode=start prompt extra_docs='' f tdocs="$tdir/$WS_DOCS_NAME/tickets/$t"
+  local agent sid='' mode=start prompt reason tdocs="$tdir/$WS_DOCS_NAME/tickets/$t"
   agent=$(agent_resolve "${JOB[AGENT]:-}" DEFAULT_AGENT)
   agent_load "$agent"
   has_cmd "$AGENT_BIN" || die "$AGENT_BIN no está instalado en este nodo"
@@ -211,13 +230,12 @@ job_execute() {
     fi
   fi
   if [[ $mode == start && $AGENT_SESSION_MODE == preassign ]]; then sid=$(new_session_id); fi
-  for f in handover.md question.md answer.md; do
-    if [[ -f $tdocs/$f ]]; then extra_docs+=", $f"; fi
-  done
+  reason=$(resume_reason "${JOB[RESTORE]:-}" "${JOB[ORIGIN]:-}")
   prompt=$(render_template "$(ws_template "prompts/${JOB[TYPE]}.md")" \
-    TICKET "$t" JOB_ID "$id" BRANCH "$branch" TICKET_DIR "$tdir" DOCS_REPO "$WS_DOCS_NAME" \
-    REPOS "$(join_by ', ' "${repos[@]}")" TICKET_DOCS "$tdocs" EXTRA_DOCS "$extra_docs" \
-    QUESTION_MODE "$AGENT_QUESTION_MODE" VALIDATION_LEVEL "$(cfg VALIDATION_LEVEL)")
+    TICKET "$t" JOB_ID "$id" JOB_REF " (job $id)" BRANCH "$branch" TICKET_DIR "$tdir" \
+    DOCS_REPO "$WS_DOCS_NAME" REPOS "$(join_by ', ' "${repos[@]}")" TICKET_DOCS "$tdocs" \
+    EXTRA_DOCS "$(ticket_extra_docs)" LAYOUT "$(ticket_layout "$(join_by ', ' "${repos[@]}")")" \
+    REASON "$reason" QUESTION_MODE "$AGENT_QUESTION_MODE" VALIDATION_LEVEL "$(cfg VALIDATION_LEVEL)")
 
   local -a argv=() labels=()
   agent_argv "$mode" "$sid" "$prompt" argv
@@ -251,6 +269,9 @@ job_supervise() {
   jd=$(job_dir "$id")
   idle_timeout=$(cfg_int AGENT_IDLE_TIMEOUT)
   while :; do
+    if [[ -z $(job_agent_status "$id") && -f $jd/switch.json && $(jq -r .state "$jd/switch.json") == requested ]]; then
+      job_switch "$id" "$term" || true
+    fi
     if [[ -n $(job_agent_status "$id") ]]; then
       job_log "$id" "el agente cerró con: $(job_agent_status "$id")"
       if [[ -f $jd/ask.json ]]; then
@@ -433,6 +454,74 @@ job_close_terminal() {
   job_log "$id" "terminal $term cerrada ($result)"
 }
 
+# --- cambio de máquina (§10.8) ---------------------------------------------------------
+
+switch_update() { # <job> <estado> [mensaje]
+  local f
+  f="$(job_dir "$1")/switch.json"
+  # shellcheck disable=SC2016 # variables de jq
+  jq --arg s "$2" --arg m "${3:-}" --argjson at "$(date +%s)" '.state = $s | .msg = $m | .updated_at = $at' "$f" |
+    write_atomic "$f"
+}
+
+# job_switch <job> <terminal> — el ticket pasa a la máquina local: handover del agente,
+# cierre de la terminal y checkpoint del trabajo en origin. Lo pide `relay switch-local`.
+job_switch() {
+  local id=$1 term=$2 jd note to out
+  jd=$(job_dir "$id")
+  note=$(jq -r '.note // ""' "$jd/switch.json")
+  to=$(cfg_int SWITCH_HANDOVER_TIMEOUT)
+  switch_update "$id" handover "pidiendo el handover al agente"
+  job_log "$id" "pasa a la máquina local: pido el handover al agente"
+  npush info "↔ pasando a la máquina local"
+  if [[ -f $jd/ask.json ]]; then
+    ask_resolve "$id" closed "" ""
+    npush resolved "cerrada: el ticket pasó a la máquina local"
+  fi
+  ticket_locate "${JOB[TICKET]}"
+  if handover_request "$term" local "$note" "$to"; then
+    job_log "$id" "handover escrito por el agente"
+  else
+    job_log "$id" "el agente no completó el handover en ${to}s: lo escribe relay"
+    handover_fallback local "$note" "el agente no completó el handover en ${to}s" ||
+      job_log "$id" "no pude escribir el handover de respaldo"
+  fi
+  switch_update "$id" checkpoint "guardando el trabajo en origin"
+  close_agent_terminal "$term"
+  if ! out=$( (ticket_checkpoint local) 2>&1); then
+    job_log "$id" "checkpoint falló: $out"
+    switch_update "$id" failed "no pude guardar el trabajo: $(tail -n 1 <<<"$out")"
+    notify error "$id" "no pude guardar el trabajo para pasarlo a local; quedó en $TK_DIR"
+    printf 'failed\n' >"$jd/status"
+    return 1
+  fi
+  job_log "$id" "checkpoint: $(tr '\t\n' ': ' <<<"$out")"
+  stop_remote_app "${JOB[WORKSPACE]}"
+  switch_update "$id" "done" "$(tr '\t\n' ': ' <<<"$out")"
+  printf 'switched\n' >"$jd/status"
+}
+
+# La app del workspace (si corre en una terminal app-<ws>) se baja al irse el ticket.
+stop_remote_app() {
+  local name
+  name=$(term_name "app-$1")
+  if hc_exists "$name"; then
+    hc_interrupt "$name"
+    hc_kill_rm "$name"
+  fi
+}
+
+# resume_reason <restore> <origin> → por qué se retoma (para el prompt resume).
+resume_reason() {
+  if [[ $1 == 1 ]]; then
+    echo "viene de otra máquina (relay switch-remote). Lo que no estaba commiteado ya está aplicado en los repos, sin commitear."
+  elif [[ $2 == resume ]]; then
+    echo "relay resume: seguí desde donde quedó."
+  else
+    echo "el humano respondió la pregunta pendiente: está en answer.md (la pregunta, en question.md)."
+  fi
+}
+
 # Ejecuta un job y lo cierra en la cola. Los errores no tiran abajo el slot.
 job_run() {
   local file=$1 id result jd
@@ -457,6 +546,7 @@ job_notify_end() {
   case $result in
     finished) text="✅ ${JOB[TYPE]} terminado" ;;
     parked) text="⏸ estacionado esperando respuesta" ;;
+    switched) text="↔ pasó a la máquina local" ;;
     cancelled) text="cancelado" ;;
     *) text="❌ falló (log: jobs/$id/log)"; type=error ;;
   esac
@@ -695,6 +785,101 @@ reply_cold() {
   if [[ -z ${RELAY_NO_DRAIN:-} ]]; then cmd_drain >/dev/null; fi
 }
 
+# --- cambio de máquina y resume (§10.7–§10.10) ------------------------------------------
+
+# active <TICKET> → "running <id>" | "pending <id>" | nada
+cmd_active() {
+  local t=${1:-} f id
+  ticket_valid "$t" || die "uso: relay-worker active <TICKET>"
+  queue_init
+  id=$(_running_job_of "$t")
+  if [[ -n $id ]]; then printf 'running %s\n' "$id"; return 0; fi
+  for f in "$(queue_dir)"/pending/*.job; do
+    [[ -f $f ]] || continue
+    if job_read "$f" && [[ ${JOB[TICKET]} == "$t" ]]; then printf 'pending %s\n' "${JOB[JOB_ID]}"; return 0; fi
+  done
+}
+
+# switch-request [--note <nota>] <TICKET> → "requested <id>" | "none"
+# Le pide al supervisor del job en curso que pase el ticket a la máquina local.
+cmd_switch_request() {
+  local note='' t id jd f st
+  while (($#)); do
+    case $1 in
+      --note) note=${2:-}; shift 2 ;;
+      -*) die "opción desconocida: $1" ;;
+      *) break ;;
+    esac
+  done
+  t=${1:-}
+  ticket_valid "$t" || die "uso: relay-worker switch-request [--note <nota>] <TICKET>"
+  ((${#note} <= 2000)) || die "la nota es demasiado larga (máx. 2000 caracteres)"
+  queue_init
+  id=$(_running_job_of "$t")
+  if [[ -z $id ]]; then
+    for f in "$(queue_dir)"/pending/*.job; do
+      [[ -f $f ]] || continue
+      if job_read "$f" && [[ ${JOB[TICKET]} == "$t" ]]; then
+        die "$t tiene un job pendiente (${JOB[JOB_ID]}); cancelalo primero: relay-worker cancel ${JOB[JOB_ID]}"
+      fi
+    done
+    echo none
+    return 0
+  fi
+  jd=$(job_dir "$id")
+  if [[ -f $jd/switch.json ]]; then
+    st=$(jq -r .state "$jd/switch.json")
+    [[ $st == failed ]] || { printf 'requested %s\n' "$id"; return 0; }
+  fi
+  jq -n --arg n "$note" --argjson at "$(date +%s)" \
+    '{to: "local", note: $n, state: "requested", msg: "", requested_at: $at, updated_at: $at}' |
+    write_atomic "$jd/switch.json"
+  job_log "$id" "pedido de pasar a la máquina local"
+  printf 'requested %s\n' "$id"
+}
+
+# switch-status <TICKET> → JSON {state, msg, job}; state: none|requested|handover|checkpoint|done|failed
+cmd_switch_status() {
+  local t=${1:-} id f
+  ticket_valid "$t" || die "uso: relay-worker switch-status <TICKET>"
+  queue_init
+  id=$(_running_job_of "$t")
+  if [[ -z $id ]] && _last_done_job_of "$t"; then id=${JOB[JOB_ID]}; fi
+  f="$(job_dir "${id:-none}")/switch.json"
+  if [[ -n $id && -f $f ]]; then
+    jq -c --arg j "$id" '{state, msg, job: $j}' "$f"
+  else
+    jq -nc --arg j "${id:-}" '{state: "none", msg: "", job: $j}'
+  fi
+}
+
+# resume-ticket [--agent <a>] <TICKET> — encola un resume con los datos del último job.
+cmd_resume_ticket() {
+  local agent='' t prev sid
+  while (($#)); do
+    case $1 in
+      --agent) agent=${2:-}; shift 2 ;;
+      -*) die "opción desconocida: $1" ;;
+      *) break ;;
+    esac
+  done
+  t=${1:-}
+  ticket_valid "$t" || die "uso: relay-worker resume-ticket [--agent <a>] <TICKET>"
+  queue_init
+  [[ -z $(cmd_active "$t") ]] || die "$t ya tiene un job en curso o pendiente"
+  _last_done_job_of "$t" || die "$t no tiene jobs en este nodo: usá relay dispatch"
+  prev=${JOB[JOB_ID]}
+  sid=''
+  if [[ -z $agent || $agent == "${JOB[AGENT]:-}" ]]; then sid=$(cat "$(job_dir "$prev")/session_id" 2>/dev/null || true); fi
+  local id
+  id=$(queue_enqueue resume "TICKET=$t" "WORKSPACE=${JOB[WORKSPACE]}" "BRANCH=${JOB[BRANCH]}" \
+    "AGENT=${agent:-${JOB[AGENT]}}" "DOCS_URL=${JOB[DOCS_URL]:-}" "REPO_URLS=${JOB[REPO_URLS]:-}" \
+    "RESUME_SESSION=$sid" ORIGIN=resume)
+  job_log "$id" "encolado (relay resume tras $prev)"
+  printf '%s\n' "$id"
+  if [[ -z ${RELAY_NO_DRAIN:-} ]]; then cmd_drain >/dev/null; fi
+}
+
 cmd_asks() { # [--workspace <ws>]
   local f ws=''
   if [[ ${1:-} == --workspace ]]; then ws=${2:-}; fi
@@ -724,6 +909,10 @@ main() {
     set-space) cmd_set_space "$@" ;;
     reply) cmd_reply "$@" ;;
     asks) cmd_asks "$@" ;;
+    active) cmd_active "$@" ;;
+    switch-request) cmd_switch_request "$@" ;;
+    switch-status) cmd_switch_status "$@" ;;
+    resume-ticket) cmd_resume_ticket "$@" ;;
     *) die "comando desconocido: $cmd (ver relay-worker help)" ;;
   esac
 }

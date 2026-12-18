@@ -24,16 +24,22 @@ source "$RELAY_HOME/lib/config.sh"
 source "$RELAY_HOME/lib/workspace.sh"
 # shellcheck source=lib/git.sh
 source "$RELAY_HOME/lib/git.sh"
+# shellcheck source=lib/ticket.sh
+source "$RELAY_HOME/lib/ticket.sh"
 # shellcheck source=lib/gh.sh
 source "$RELAY_HOME/lib/gh.sh"
 # shellcheck source=lib/hc.sh
 source "$RELAY_HOME/lib/hc.sh"
+# shellcheck source=lib/handover.sh
+source "$RELAY_HOME/lib/handover.sh"
 # shellcheck source=lib/agents.sh
 source "$RELAY_HOME/lib/agents.sh"
 # shellcheck source=lib/queue.sh
 source "$RELAY_HOME/lib/queue.sh"
 # shellcheck source=lib/remote.sh
 source "$RELAY_HOME/lib/remote.sh"
+# shellcheck source=lib/local.sh
+source "$RELAY_HOME/lib/local.sh"
 
 relay_usage() {
   cat <<'EOF'
@@ -53,9 +59,15 @@ Nodo remoto
   reply <TICKET> "<texto>"    responde la pregunta del agente (en caliente o estacionado)
   view                        muestra los jobs remotos en herdr-app (space relay-<ws>)
 
+Cambio de máquina
+  switch-remote [TICKET] ["nota"]  handover del agente local, guarda el WIP y sigue en remoto
+  switch-local TICKET ["nota"]     handover del agente remoto, trae el WIP y sigue acá
+  resume [TICKET]                  abre un agente que retoma el ticket (spec + handover)
+
 Agentes
   finish ok|parked|failed ["resumen"] lo llama el agente al terminar su tarea
   relay-ask "<pregunta>" [opción…]    el agente le pregunta algo al humano (no bloquea)
+  pack-context [--done]               insumos y cierre de handover.md (skill relay-handover)
 
 Opciones globales
   -h, --help                  esta ayuda

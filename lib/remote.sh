@@ -45,3 +45,16 @@ ensure_remote_space() {
     log_warn "no pude registrar el space en $m"
   return 0
 }
+
+# ws_repo_urls → "repo=url,repo=url…" de los repos de código clonados acá con origin.
+ws_repo_urls() {
+  local repo dir pairs=()
+  for repo in "${WS_REPOS[@]}"; do
+    dir=$WS_ROOT/$repo
+    if git_is_repo "$dir" && git_has_origin "$dir"; then pairs+=("$repo=$(g "$dir" remote get-url origin)"); fi
+  done
+  join_by , "${pairs[@]}"
+}
+
+# remote_active <ticket> → "running <id>" | "pending <id>" | nada
+remote_active() { remote_worker active "$1" || die "no pude consultar la cola de $(remote_machine)"; }

@@ -42,6 +42,15 @@ case $cmd in
     printf '%s\n' "$name|$cwd|$labels|$*" >>"$D/runs.log"
     echo "$addr" >"$D/terms/$name.addr"
     echo "$labels" >"$D/terms/$name.labels"
+    echo "$cwd" >"$D/terms/$name.cwd"
+    app=''
+    for a in "$@"; do
+      case ${a##*/} in
+        claude) app=claude-code; break ;;
+        codex) app=codex; break ;;
+      esac
+    done
+    echo "$app" >"$D/terms/$name.app"
     # cerrar fd 3 (bats espera a quien lo tenga abierto) y stdin
     (cd "$cwd" && exec "$@") >>"$D/terms/$name.out" 2>&1 </dev/null 3>&- &
     echo $! >"$D/terms/$name.pid"
@@ -54,13 +63,25 @@ case $cmd in
     status=$(cat "$D/terms/$n.status" 2>/dev/null || echo '{"state":"working"}')
     jq -nc --arg s "$st" --argjson status "$status" --argjson labels "$(cat "$D/terms/$n.labels")" \
       --argjson turn "$(cat "$D/terms/$n.turn" 2>/dev/null || echo 1)" \
-      '{state: $s, status: $status, turn: $turn, labels: $labels}'
+      --arg cwd "$(cat "$D/terms/$n.cwd" 2>/dev/null)" --arg app "$(cat "$D/terms/$n.app" 2>/dev/null)" \
+      '{address: "x", state: $s, status: ($status + (if $app != "" then {app: $app} else {} end)), turn: $turn,
+        labels: $labels, cwd: $cwd, foreground: {cwd: $cwd}}'
     ;;
   read) n=$(resolve "$1") || exit 3; cat "$D/terms/$n.screen" 2>/dev/null || true ;;
   keys) n=$(resolve "$1") || exit 3; shift; echo "$*" >>"$D/terms/$n.keys"; rm -f "$D/terms/$n.status" "$D/terms/$n.screen" ;;
   wait) sleep 0.2 ;;
+  interrupt)
+    n=$(resolve "$1") || exit 3
+    echo interrupt >>"$D/terms/$n.keys"
+    echo '{"state":"done"}' >"$D/terms/$n.status"
+    ;;
   send)
-    [[ $1 == --force ]] && shift
+    while [[ $1 == --* ]]; do
+      case $1 in
+        --if | --timeout) shift 2 ;;
+        *) shift ;;
+      esac
+    done
     n=$(resolve "$1") || exit 3
     printf '%s\n' "$2" >>"$D/terms/$n.sent"
     ;;
@@ -74,17 +95,32 @@ case $cmd in
     done
     ;;
   ls)
+    filter='{}'
+    while (($#)); do
+      case $1 in
+        --label) filter=$(jq -c --arg k "${2%%=*}" --arg v "${2#*=}" '. + {($k): $v}' <<<"$filter"); shift 2 ;;
+        *) shift ;;
+      esac
+    done
     { for f in "$D"/terms/*.addr; do
         [[ -f $f ]] || continue
         n=$(basename "$f" .addr)
         jq -nc --arg a "$(<"$f")" --arg n "$n" --arg s "$(term_state "$n")" --argjson l "$(cat "$D/terms/$n.labels")" \
-          '{address: $a, name: $n, state: $s, labels: $l}'
+          --arg cwd "$(cat "$D/terms/$n.cwd" 2>/dev/null)" --arg app "$(cat "$D/terms/$n.app" 2>/dev/null)" \
+          --argjson want "$filter" \
+          'select(all($want | to_entries[]; . as $e | $l[$e.key] == $e.value))
+           | {address: $a, name: $n, state: $s, cwd: $cwd, agent: (if $app == "" then null else $app end), labels: $l}'
       done; } | jq -sc '{terminals: .}'
     ;;
   exec)
     while (($#)); do
       case $1 in
-        --on | --timeout | --cwd) shift 2 ;;
+        --on)
+          # "otra máquina": su entorno (NODE, WORKSPACES_ROOT…) sale de remote.env
+          if [[ -f $D/remote.env ]]; then set -a; source "$D/remote.env"; set +a; fi
+          shift 2
+          ;;
+        --timeout | --cwd) shift 2 ;;
         --) shift; break ;;
         *) break ;;
       esac

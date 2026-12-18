@@ -90,6 +90,14 @@ render_template() {
   printf '%s\n' "$content"
 }
 
+# Escritura atómica (tmp + mv en el mismo directorio).
+write_atomic() { # <archivo> ← stdin
+  local f=$1 tmp
+  tmp="$(dirname "$f")/.tmp-$$-$RANDOM"
+  cat >"$tmp"
+  mv "$tmp" "$f"
+}
+
 # join_by <sep> <items...>
 join_by() {
   local sep=$1 out='' item

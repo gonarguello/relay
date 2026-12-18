@@ -19,36 +19,6 @@ corregí y volvé a correrlo.
 EOF
 }
 
-# _finish_ticket → ticket desde RELAY_TICKET, la rama del repo actual, el directorio del
-# ticket (.worktrees/<T>) o, en la raíz del workspace, la rama actual de docs.
-# Requiere ws_load.
-_finish_ticket() {
-  local top branch base
-  if [[ -n ${RELAY_TICKET:-} ]]; then printf '%s' "$RELAY_TICKET"; return 0; fi
-  if top=$(git rev-parse --show-toplevel 2>/dev/null); then
-    branch=$(git_current_branch "$top")
-    if ticket_valid "${branch#*/}"; then printf '%s' "${branch#*/}"; return 0; fi
-  fi
-  base=$(basename "$PWD")
-  if [[ $(basename "$(dirname "$PWD")") == .worktrees ]] && ticket_valid "$base"; then
-    printf '%s' "$base"
-    return 0
-  fi
-  branch=$(git_current_branch "$WS_DOCS")
-  if ticket_valid "${branch#*/}"; then printf '%s' "${branch#*/}"; return 0; fi
-  return 1
-}
-
-# ¿El repo tiene trabajo propio del ticket? (cambios sin commitear o commits sobre la base)
-_finish_touched() {
-  local dir=$1 base n
-  base=$(cfg BASE_BRANCH)
-  git_is_clean "$dir" || return 0
-  git_remote_branch_exists "$dir" "$base" || return 0
-  n=$(g "$dir" rev-list --count "origin/$base..HEAD" 2>/dev/null || echo 0)
-  ((n > 0))
-}
-
 cmd_finish() {
   local result=${1:-} summary=${2:-}
   case $result in
@@ -58,33 +28,20 @@ cmd_finish() {
     *) cmd_finish_usage >&2; exit 2 ;;
   esac
 
-  local ticket
+  local ticket repo dir docs branch
   ws_load "$PWD"
-  ticket=$(_finish_ticket) || die "no pude determinar el ticket: corré relay finish desde el directorio del ticket"
+  ticket=$(ticket_from_context) || die "no pude determinar el ticket: corré relay finish desde el directorio del ticket"
   ticket_valid "$ticket" || die "ticket inválido: $ticket"
 
   # --- dónde están los repos del ticket: directorio del ticket (remoto) o el workspace ---
-  local tdir="$WS_ROOT/.worktrees/$ticket" docs='' repo dir branch=''
-  local -a code_dirs=()
-  if [[ -d $tdir ]]; then
-    if [[ -d $tdir/$WS_DOCS_NAME ]]; then docs=$tdir/$WS_DOCS_NAME; fi
-    for repo in "${WS_REPOS[@]}"; do
-      if [[ -d $tdir/$repo ]]; then code_dirs+=("$tdir/$repo"); fi
-    done
-  else
-    branch=$(ticket_branch_in_repo "$WS_DOCS" "$ticket" 2>/dev/null || true)
-    if [[ -n $branch && $(git_current_branch "$WS_DOCS") == "$branch" ]]; then docs=$WS_DOCS; fi
-    for repo in "${WS_REPOS[@]}"; do
-      dir=$WS_ROOT/$repo
-      if git_is_repo "$dir" && [[ $(git_current_branch "$dir") == */"$ticket" ]]; then code_dirs+=("$dir"); fi
-    done
-  fi
-  if [[ -n $docs ]]; then branch=$(git_current_branch "$docs"); fi
+  ticket_locate "$ticket"
+  docs=$TK_DOCS branch=$TK_BRANCH
+  local -a code_dirs=("${TK_CODE_DIRS[@]}")
 
   local -a touched=()
   for dir in "${code_dirs[@]}"; do
     [[ $(git_current_branch "$dir") == */"$ticket" ]] || die "$(basename "$dir") no está en la rama del ticket"
-    if _finish_touched "$dir"; then touched+=("$dir"); fi
+    if ticket_repo_touched "$dir"; then touched+=("$dir"); fi
   done
   if ((${#touched[@]} == 0)); then
     log_warn "ningún repo de código tiene cambios para $ticket"

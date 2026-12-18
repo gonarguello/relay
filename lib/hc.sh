@@ -47,6 +47,8 @@ hc_keys() {
   _hc keys "$t" "$@" >/dev/null
 }
 hc_send() { _hc send "$@" >/dev/null; }
+# Aprieta la tecla de stop del programa (hc sabe cuál es para cada agente).
+hc_interrupt() { _hc interrupt "$1" >/dev/null 2>&1 || true; }
 # Espera a que deje de trabajar (o el timeout). Nunca falla: el llamador re-evalúa.
 hc_wait() { _hc wait "$1" --timeout "${2:-60}" >/dev/null 2>&1 || true; }
 hc_kill_rm() {
@@ -59,13 +61,22 @@ hc_label() {
   _hc label "$t" "$@" >/dev/null
 }
 
-# hc_find_live <label k=v> → direcciones de terminales vivas con ese label.
+# hc_find_live <label k=v>… → direcciones de terminales vivas con esos labels.
+# (`hc ls` no devuelve los labels: el filtro lo hace hc)
 hc_find_live() {
-  local k=${1%%=*} v=${1#*=}
-  _hc ls --json 2>/dev/null |
-    jq -r --arg k "$k" --arg v "$v" \
-      '.terminals[]? | select(.state == "live" and (.labels // {})[$k] == $v) | .address'
+  local args=(ls --json) l
+  for l in "$@"; do args+=(--label "$l"); done
+  _hc "${args[@]}" 2>/dev/null | jq -r '.terminals[]? | select(.state == "live") | .address'
 }
+
+# hc_agents_live → "dirección<TAB>app" de las terminales vivas con un agente reconocido por hc.
+hc_agents_live() {
+  _hc ls --json 2>/dev/null | jq -r '.terminals[]? | select(.state == "live" and (.agent // "") != "")
+    | "\(.address)\t\(.agent)"'
+}
+
+# hc_cwd <t> → directorio actual del programa en primer plano (o el de la terminal).
+hc_cwd() { hc_get "$1" | jq -r '.foreground.cwd // .cwd // empty'; }
 
 # --- otra máquina -----------------------------------------------------------------
 

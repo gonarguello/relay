@@ -4,7 +4,7 @@
 
 cmd_status_usage() {
   cat <<'EOF'
-Uso: relay status [--fetch] [--no-gh]
+Uso: relay status [--fetch] [--no-gh] [--remote]
 
 Muestra cada repo (rama actual, cambios, distancia a origin/<base>) y cada ticket
 con rama en el workspace, con su estado derivado:
@@ -16,16 +16,18 @@ con rama en el workspace, con su estado derivado:
 
   --fetch   hace fetch antes (por defecto usa las refs locales)
   --no-gh   no consulta PRs
+  --remote  agrega la cola de jobs del nodo remoto (REMOTE_MACHINE)
 EOF
 }
 
 cmd_status() {
-  local do_fetch=0 use_gh=1
+  local do_fetch=0 use_gh=1 show_remote=0
   while (($#)); do
     case $1 in
       -h | --help) cmd_status_usage; return 0 ;;
       --fetch) do_fetch=1; shift ;;
       --no-gh) use_gh=0; shift ;;
+      --remote) show_remote=1; shift ;;
       *) die "argumento inesperado: $1" ;;
     esac
   done
@@ -60,6 +62,12 @@ cmd_status() {
     printf 'REPO\tRAMA\tÁRBOL\tVS %s\n' "$base"
     printf '%s\n' "${repo_rows[@]}"
   } | print_table
+
+  if ((show_remote)); then
+    printf '\n'
+    log_head "Cola en $(remote_machine)"
+    remote_worker list || log_warn "no pude consultar la cola remota"
+  fi
 
   local -A tickets=()
   local t

@@ -79,3 +79,22 @@ push_commit_from_other() {
 }
 
 current_branch() { git -C "$1" symbolic-ref --short HEAD; }
+
+# Fakes de hc / herdr-app / flock / claude (F2+).
+setup_fakes() {
+  export FAKE_HC_DIR=$TEST_ROOT/fakehc
+  mkdir -p "$FAKE_HC_DIR"
+  export RELAY_HC_BIN=$RELAY_HOME/tests/fakes/hc
+  export RELAY_HERDR_APP_BIN=$RELAY_HOME/tests/fakes/herdr-app
+  export RELAY_FLOCK_BIN=$RELAY_HOME/tests/fakes/flock
+  export PATH="$RELAY_HOME/tests/fakes:$RELAY_HOME/bin:$PATH"
+  export RELAY_SUPERVISE_IDLE_SLEEP=0.2
+}
+
+# Ticket listo para despachar: rama en docs (con spec) y en acme-api, ambas pusheadas.
+ready_ticket() {
+  local t=$1
+  (cd "$WS" && "$RELAY" init "$t" api) 2>/dev/null
+  git -C "$WS/acme-docs" push -q -u origin "feat/$t" 2>/dev/null
+  git -C "$WS/acme-api" push -q -u origin "feat/$t" 2>/dev/null
+}

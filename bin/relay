@@ -26,6 +26,14 @@ source "$RELAY_HOME/lib/workspace.sh"
 source "$RELAY_HOME/lib/git.sh"
 # shellcheck source=lib/gh.sh
 source "$RELAY_HOME/lib/gh.sh"
+# shellcheck source=lib/hc.sh
+source "$RELAY_HOME/lib/hc.sh"
+# shellcheck source=lib/agents.sh
+source "$RELAY_HOME/lib/agents.sh"
+# shellcheck source=lib/queue.sh
+source "$RELAY_HOME/lib/queue.sh"
+# shellcheck source=lib/remote.sh
+source "$RELAY_HOME/lib/remote.sh"
 
 relay_usage() {
   cat <<'EOF'
@@ -38,7 +46,14 @@ Workspace
   init <TICKET> [repo…]       rama en docs + tickets/<TICKET>/spec.md (+ ramas en repos)
   branch <TICKET> <repo…>     crea la rama del ticket en repos adicionales
   sync                        fetch, actualiza la base, limpia worktrees, lista ramas activas
-  status                      estado de repos y tickets del workspace
+  status [--remote]           estado de repos y tickets (y la cola del nodo remoto)
+
+Nodo remoto
+  dispatch <TICKET> <repo> [agente]   delega la implementación al nodo remoto
+  view                        muestra los jobs remotos en herdr-app (space relay-<ws>)
+
+Agentes
+  finish ok|parked|failed ["resumen"] lo llama el agente al terminar su tarea
 
 Opciones globales
   -h, --help                  esta ayuda

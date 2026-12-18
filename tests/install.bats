@@ -47,3 +47,24 @@ setup() {
   [ ! -e "$BIN" ]
   [ ! -e "$RELAY_CONFIG_DIR/machine.conf" ]
 }
+
+@test "--agents enlaza skills y configura confianza solo de agentes instalados; --uninstall revierte" {
+  setup_fakes   # trae un `claude` falso en PATH
+  # PATH controlado: sin el codex real que pueda tener la máquina
+  local p d
+  p="$RELAY_HOME/tests/fakes"
+  for d in bash git jq; do p+=":$(dirname "$(command -v "$d")")"; done
+  PATH="$p:/usr/bin:/bin" run "$RELAY_HOME/install.sh" --bin-dir "$BIN" --agents
+  [ "$status" -eq 0 ]
+  [[ $output == *"codex: codex no está instalado"* ]]
+  [ -L "$HOME/.claude/skills/relay-protocol" ]
+  root=$(cd "$HOME/Documents/Workspace" && pwd -P)
+  [ "$(jq -r --arg p "$root" '.projects[$p].hasTrustDialogAccepted' "$HOME/.claude.json")" = true ]
+  [ ! -e "$HOME/.codex/config.toml" ]
+  run "$RELAY_HOME/install.sh" --uninstall --bin-dir "$BIN"
+  [ "$status" -eq 0 ]
+  [ ! -e "$HOME/.claude/skills/relay-protocol" ]
+  [ ! -e "$BIN/relay" ]
+  [ "$(jq -r --arg p "$root" '.projects[$p].hasTrustDialogAccepted // "none"' "$HOME/.claude.json")" = none ]
+  [ -f "$RELAY_CONFIG_DIR/machine.conf" ]
+}

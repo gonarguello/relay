@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# hc falso para tests. Estado en $FAKE_HC_DIR:
+#   terms/<nombre>.{addr,pid,labels,status,screen}  runs.log  calls.log
+set -euo pipefail
+D=${FAKE_HC_DIR:?}
+mkdir -p "$D/terms"
+echo "$*" >>"$D/calls.log"
+
+resolve() { # nombre o dirección → nombre
+  local t=${1#*/} f
+  if [[ -f $D/terms/$t.addr ]]; then echo "$t"; return 0; fi
+  for f in "$D"/terms/*.addr; do
+    [[ -f $f ]] || continue
+    if [[ $(<"$f") == "$t" ]]; then basename "$f" .addr; return 0; fi
+  done
+  return 1
+}
+term_state() {
+  local n=$1 pid
+  pid=$(cat "$D/terms/$n.pid" 2>/dev/null || echo)
+  if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then echo live; else echo finished; fi
+}
+
+cmd=$1; shift
+case $cmd in
+  run)
+    name='' cwd=$PWD labels='{}'
+    while (($#)); do
+      case $1 in
+        --name) name=$2; shift 2 ;;
+        --cwd) cwd=$2; shift 2 ;;
+        --label) labels=$(jq -c --arg k "${2%%=*}" --arg v "${2#*=}" '. + {($k): $v}' <<<"$labels"); shift 2 ;;
+        --) shift; break ;;
+        --*) shift ;;
+      esac
+    done
+    if [[ -n $name && -f $D/terms/$name.addr && $(term_state "$name") == live ]]; then
+      echo '{"error":{"kind":"name_taken"}}' >&2; exit 4
+    fi
+    n=$(( $(cat "$D/counter" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$D/counter"
+    addr="t$n"
+    printf '%s\n' "$name|$cwd|$labels|$*" >>"$D/runs.log"
+    echo "$addr" >"$D/terms/$name.addr"
+    echo "$labels" >"$D/terms/$name.labels"
+    # cerrar fd 3 (bats espera a quien lo tenga abierto) y stdin
+    (cd "$cwd" && exec "$@") >>"$D/terms/$name.out" 2>&1 </dev/null 3>&- &
+    echo $! >"$D/terms/$name.pid"
+    printf '{"address":"%s","name":"%s","state":"live"}\n' "$addr" "$name"
+    ;;
+  get)
+    [[ $1 == --json ]] && shift
+    n=$(resolve "$1") || { echo '{"error":{"kind":"not_found"}}' >&2; exit 3; }
+    st=$(term_state "$n")
+    status=$(cat "$D/terms/$n.status" 2>/dev/null || echo '{"state":"working"}')
+    jq -nc --arg s "$st" --argjson status "$status" --argjson labels "$(cat "$D/terms/$n.labels")" \
+      '{state: $s, status: $status, turn: 1, labels: $labels}'
+    ;;
+  read) n=$(resolve "$1") || exit 3; cat "$D/terms/$n.screen" 2>/dev/null || true ;;
+  keys) n=$(resolve "$1") || exit 3; shift; echo "$*" >>"$D/terms/$n.keys"; rm -f "$D/terms/$n.status" "$D/terms/$n.screen" ;;
+  wait) sleep 0.2 ;;
+  send) : ;;
+  kill) n=$(resolve "$1") || exit 0; kill "$(cat "$D/terms/$n.pid")" 2>/dev/null || true ;;
+  rm) n=$(resolve "$1") || exit 0; rm -f "$D/terms/$n".* ;;
+  label)
+    n=$(resolve "$1") || exit 3; shift
+    for kv in "$@"; do
+      jq -c --arg k "${kv%%=*}" --arg v "${kv#*=}" '. + {($k): $v}' "$D/terms/$n.labels" >"$D/terms/$n.labels.tmp"
+      mv "$D/terms/$n.labels.tmp" "$D/terms/$n.labels"
+    done
+    ;;
+  ls)
+    { for f in "$D"/terms/*.addr; do
+        [[ -f $f ]] || continue
+        n=$(basename "$f" .addr)
+        jq -nc --arg a "$(<"$f")" --arg n "$n" --arg s "$(term_state "$n")" --argjson l "$(cat "$D/terms/$n.labels")" \
+          '{address: $a, name: $n, state: $s, labels: $l}'
+      done; } | jq -sc '{terminals: .}'
+    ;;
+  exec)
+    while (($#)); do
+      case $1 in
+        --on | --timeout | --cwd) shift 2 ;;
+        --) shift; break ;;
+        *) break ;;
+      esac
+    done
+    exec "$@"
+    ;;
+  *) echo "fake hc: comando no soportado: $cmd" >&2; exit 2 ;;
+esac

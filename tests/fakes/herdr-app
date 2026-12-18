@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# herdr-app falso: ventana "abierta" si existe $FAKE_HC_DIR/app-up.
+set -euo pipefail
+D=${FAKE_HC_DIR:?}
+echo "$*" >>"$D/app.log"
+case $1 in
+  status) [[ -f $D/app-up ]] ;;
+  ls) [[ -f $D/app-up ]] || exit 1; cat "$D/app-spaces.json" 2>/dev/null || echo '{"spaces":[]}' ;;
+  do)
+    [[ $2 == space.new ]] || exit 2
+    jq -nc '{space: "iris/spFAKE1", tab: "iris/tbFAKE", terminal: "iris/t1"}'
+    ;;
+  *) exit 2 ;;
+esac

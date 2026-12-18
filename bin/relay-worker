@@ -1,0 +1,373 @@
+#!/usr/bin/env bash
+# relay-worker — cola de jobs, slots con flock, worktrees y supervisión de agentes.
+# Corre en el nodo remoto. Ver docs/design.md §8–§9.
+set -Eeuo pipefail
+
+_relay_resolve_home() {
+  local src=${BASH_SOURCE[0]} dir
+  while [[ -L $src ]]; do
+    dir=$(cd -P "$(dirname "$src")" && pwd)
+    src=$(readlink "$src")
+    if [[ $src != /* ]]; then src=$dir/$src; fi
+  done
+  cd -P "$(dirname "$src")/.." && pwd
+}
+RELAY_HOME=${RELAY_HOME:-$(_relay_resolve_home)}
+export RELAY_HOME
+
+# shellcheck source=lib/common.sh
+source "$RELAY_HOME/lib/common.sh"
+# shellcheck source=lib/config.sh
+source "$RELAY_HOME/lib/config.sh"
+# shellcheck source=lib/workspace.sh
+source "$RELAY_HOME/lib/workspace.sh"
+# shellcheck source=lib/git.sh
+source "$RELAY_HOME/lib/git.sh"
+# shellcheck source=lib/gh.sh
+source "$RELAY_HOME/lib/gh.sh"
+# shellcheck source=lib/hc.sh
+source "$RELAY_HOME/lib/hc.sh"
+# shellcheck source=lib/agents.sh
+source "$RELAY_HOME/lib/agents.sh"
+# shellcheck source=lib/queue.sh
+source "$RELAY_HOME/lib/queue.sh"
+
+export RELAY_CMD=worker
+FLOCK_BIN=${RELAY_FLOCK_BIN:-flock}
+SELF="$RELAY_HOME/bin/relay-worker"
+
+usage() {
+  cat <<'EOF'
+relay-worker — cola y ejecución de jobs (nodo remoto)
+
+  enqueue <tipo> CLAVE=valor…   encola un job e inicia los slots libres; imprime el JOB_ID
+  drain                         inicia un runner por cada slot libre (MAX_WORKERS)
+  run-slot <n>                  (interno) procesa jobs mientras haya pendientes
+  run-job <archivo.job>         ejecuta un job en primer plano (debug)
+  list                          jobs en curso y pendientes
+  cancel <JOB_ID>               marca el job como fallido; el supervisor libera el slot
+  info                          JSON con versión, nodo y WORKSPACES_ROOT
+  ensure-dir <workspace>        crea <WORKSPACES_ROOT>/<workspace> e imprime la ruta
+  set-space <workspace> <id>    guarda el space de herdr-app y etiqueta los jobs vivos
+EOF
+}
+
+# --- utilidades -----------------------------------------------------------------------
+
+ws_root_for() {
+  [[ $1 =~ ^[A-Za-z0-9._-]+$ ]] || die "workspace inválido: '$1'"
+  printf '%s/%s' "$(cfg_path WORKSPACES_ROOT)" "$1"
+}
+
+space_file() { printf '%s/spaces/%s' "$(relay_state_dir)" "$1"; }
+
+term_name() { # <ticket> [rol] → nombre de terminal hc
+  local n
+  n=$(tr '[:upper:]' '[:lower:]' <<<"$1")
+  if [[ -n ${2:-} && $2 != implement && $2 != resume ]]; then n+="-$2"; fi
+  printf '%s' "${n:0:32}"
+}
+
+# Clona <url> en <dir> si no existe. GitHub https → gh (usa el protocolo configurado).
+ensure_clone() {
+  local dir=$1 url=$2 slug
+  if [[ -d $dir/.git ]]; then return 0; fi
+  [[ -n $url ]] || die "no existe $dir y el job no trae URL para clonarlo"
+  mkdir -p "$(dirname "$dir")"
+  slug=${url#https://github.com/}
+  slug=${slug%.git}
+  if [[ $url == https://github.com/* && $slug =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] && gh_enabled; then
+    gh repo clone "$slug" "$dir" -- -q
+  else
+    git clone -q "$url" "$dir"
+  fi
+  log_ok "clonado $(basename "$dir")"
+}
+
+# worktree_ensure <repo-dir> <worktree> <rama> — crea o actualiza el worktree del ticket.
+worktree_ensure() {
+  local dir=$1 wt=$2 branch=$3
+  git_fetch_or_die "$dir"
+  if [[ -d $wt ]]; then
+    [[ $(git_current_branch "$wt") == "$branch" ]] || die "$wt no está en $branch"
+    git_is_clean "$wt" || die "$wt tiene cambios sin commitear; revisalo antes de re-ejecutar"
+    if git_remote_branch_exists "$dir" "$branch"; then
+      g "$wt" merge -q --ff-only "origin/$branch" || die "$wt divergió de origin/$branch"
+    fi
+    return 0
+  fi
+  mkdir -p "$(dirname "$wt")"
+  if git_local_branch_exists "$dir" "$branch"; then
+    g "$dir" worktree add -q "$wt" "$branch"
+    if git_remote_branch_exists "$dir" "$branch"; then
+      g "$wt" merge -q --ff-only "origin/$branch" || die "$branch local divergió de origin"
+    fi
+  elif git_remote_branch_exists "$dir" "$branch"; then
+    g "$dir" worktree add -q --track -b "$branch" "$wt" "origin/$branch"
+  else
+    die "$(basename "$dir"): la rama $branch no existe en origin (¿se pusheó?)"
+  fi
+}
+
+notify() { # <nivel> <job_id> <mensaje> — F3 suma Telegram
+  job_log "$2" "[$1] $3"
+}
+
+# --- ejecución de un job ----------------------------------------------------------------
+
+job_execute() {
+  local id=${JOB[JOB_ID]} t=${JOB[TICKET]} wsname=${JOB[WORKSPACE]} repo=${JOB[REPO]:-} branch=${JOB[BRANCH]:-}
+  local root docs_name
+  [[ -n $repo && -n $branch ]] || die "el job no trae REPO y BRANCH"
+  root=$(ws_root_for "$wsname")
+  docs_name=$(basename "${JOB[DOCS_URL]:-}" .git)
+
+  # 1. clones y config del proyecto
+  if [[ -n $docs_name ]]; then ensure_clone "$root/$docs_name" "${JOB[DOCS_URL]}"; fi
+  ensure_clone "$root/$repo" "${JOB[REPO_URL]:-}"
+  ws_load "$root"
+  git_fetch_or_die "$WS_DOCS"
+  if [[ $(git_current_branch "$WS_DOCS") == "$(cfg BASE_BRANCH)" ]] && git_is_clean "$WS_DOCS"; then
+    g "$WS_DOCS" merge -q --ff-only "origin/$(cfg BASE_BRANCH)" || true
+  fi
+  [[ -n ${WS_REPO_ALIAS[$repo]+x} ]] || die "$repo no está en REPOS del proyecto"
+
+  # 2. worktrees
+  local wt_code="$WS_ROOT/.worktrees/$repo/$t" wt_docs="$WS_ROOT/.worktrees/$WS_DOCS_NAME/$t"
+  worktree_ensure "$WS_ROOT/$repo" "$wt_code" "$branch"
+  worktree_ensure "$WS_DOCS" "$wt_docs" "$branch"
+  [[ -f $wt_docs/tickets/$t/spec.md ]] || die "no existe tickets/$t/spec.md en la rama $branch de docs"
+
+  # 3. agente
+  local agent sid='' prompt extra_docs='' f
+  agent=$(agent_resolve "${JOB[AGENT]:-}" DEFAULT_AGENT)
+  agent_load "$agent"
+  has_cmd "$AGENT_BIN" || die "$AGENT_BIN no está instalado en este nodo"
+  if [[ $AGENT_SESSION_MODE == preassign ]]; then sid=$(new_session_id); fi
+  for f in handover.md question.md answer.md; do
+    if [[ -f $wt_docs/tickets/$t/$f ]]; then extra_docs+=", $f"; fi
+  done
+  prompt=$(render_template "$(ws_template "prompts/${JOB[TYPE]}.md")" \
+    TICKET "$t" JOB_ID "$id" REPO "$repo" BRANCH "$branch" WORKTREE "$wt_code" \
+    TICKET_DOCS "$wt_docs/tickets/$t" EXTRA_DOCS "$extra_docs" \
+    QUESTION_MODE "$AGENT_QUESTION_MODE" VALIDATION_LEVEL "$(cfg VALIDATION_LEVEL)")
+
+  local -a argv=() labels=()
+  agent_argv start "$sid" "$prompt" argv
+  labels=(relay=1 "relay.ticket=$t" "relay.job=$id" "relay.role=${JOB[TYPE]}" "relay.workspace=$wsname")
+  if [[ -f $(space_file "$wsname") ]]; then labels+=("herdr.space=$(<"$(space_file "$wsname")")"); fi
+
+  local name addr since
+  name=$(term_name "$t" "${JOB[TYPE]}")
+  if hc_exists "$name"; then
+    job_log "$id" "cerrando la terminal anterior del ticket ($name)"
+    hc_kill_rm "$name"
+  fi
+  since=$(date +%s)
+  addr=$(hc_run_bg "$name" "$wt_code" labels \
+    env "RELAY_TICKET=$t" "RELAY_JOB_ID=$id" "RELAY_NODE=$(cfg NODE)" "RELAY_WORKSPACE=$wsname" \
+    "${argv[@]}") || die "hc no pudo lanzar el agente"
+  local jd
+  jd=$(job_dir "$id")
+  printf '%s\n' "$addr" >"$jd/terminal"
+  printf '%s\n' "$agent" >"$jd/agent"
+  if [[ -n $sid ]]; then printf '%s\n' "$sid" >"$jd/session_id"; fi
+  job_log "$id" "agente $agent lanzado en $addr ($wt_code)"
+
+  job_supervise "$id" "$addr" "$wt_code" "$since"
+}
+
+# Supervisa al agente hasta que declare su resultado con `relay finish`.
+job_supervise() {
+  local id=$1 term=$2 wt=$3 since=$4 jd tsv state status kind msg _turn keys
+  local idle_since=0 idle_noted=0 last_block='' idle_timeout
+  jd=$(job_dir "$id")
+  idle_timeout=$(cfg_int AGENT_IDLE_TIMEOUT)
+  while :; do
+    if [[ -n $(job_agent_status "$id") ]]; then
+      job_log "$id" "el agente cerró con: $(job_agent_status "$id")"
+      return 0
+    fi
+    tsv=$(hc_status_tsv "$term")
+    IFS=$'\t' read -r state status kind msg _turn <<<"$tsv"
+    if [[ $state != live ]]; then
+      notify error "$id" "la terminal $term terminó ($state) sin relay finish"
+      printf 'failed\n' >"$jd/status"
+      return 0
+    fi
+    if [[ ! -s $jd/session_id ]] && declare -F agent_discover_session >/dev/null; then
+      agent_discover_session "$wt" "$since" >"$jd/session_id" 2>/dev/null || : >"$jd/session_id"
+    fi
+    if [[ $status == working ]]; then
+      idle_since=0 idle_noted=0 last_block=''
+      hc_wait "$term" 60
+      continue
+    fi
+    keys=$(agent_startup_dialog "$tsv" "$(hc_screen "$term")")
+    if [[ -n $keys ]]; then
+      job_log "$id" "diálogo conocido → teclas: $keys"
+      # shellcheck disable=SC2086 # las teclas van como argumentos separados
+      hc_keys "$term" $keys
+      sleep 2
+      continue
+    fi
+    case $status in
+      blocked | error)
+        if [[ $last_block != "$status|$kind|$msg" ]]; then
+          last_block="$status|$kind|$msg"
+          notify request "$id" "agente $status ${kind:+($kind) }${msg}"
+        fi
+        sleep 5
+        ;;
+      *)
+        if ((idle_since == 0)); then idle_since=$(date +%s); fi
+        if ((!idle_noted && $(date +%s) - idle_since > idle_timeout)); then
+          idle_noted=1
+          notify request "$id" "el agente terminó su turno hace más de ${idle_timeout}s sin relay finish"
+        fi
+        sleep "${RELAY_SUPERVISE_IDLE_SLEEP:-3}"
+        ;;
+    esac
+  done
+}
+
+# Ejecuta un job y lo cierra en la cola. Los errores no tiran abajo el slot.
+job_run() {
+  local file=$1 id result jd
+  job_read "$file" || { log_err "job ilegible: $file"; mv "$file" "$(queue_dir)/done/" 2>/dev/null || true; return 0; }
+  id=${JOB[JOB_ID]}
+  jd=$(job_dir "$id")
+  mkdir -p "$jd"
+  if (job_execute) >>"$jd/log" 2>&1; then
+    result=$(job_agent_status "$id")
+  else
+    result=''
+    job_log "$id" "el job falló antes de terminar (ver log)"
+  fi
+  queue_complete "$id" "${result:-failed}"
+  job_log "$id" "fin: ${result:-failed}"
+}
+
+# --- comandos -----------------------------------------------------------------------------
+
+cmd_enqueue() {
+  local type=${1:-} id
+  [[ -n $type ]] || die "uso: relay-worker enqueue <tipo> CLAVE=valor…"
+  shift
+  id=$(queue_enqueue "$type" "$@")
+  job_log "$id" "encolado ($type)"
+  printf '%s\n' "$id"
+  if [[ -z ${RELAY_NO_DRAIN:-} ]]; then cmd_drain >/dev/null; fi
+}
+
+# Cada slot corre como terminal hc oculta: sobrevive a `hc exec` (que mata a sus hijos)
+# y su nombre único (relay-slot-N) más el flock impiden dos runners por slot.
+cmd_drain() {
+  local n max lock
+  max=$(cfg_int MAX_WORKERS)
+  queue_init
+  for ((n = 1; n <= max; n++)); do
+    lock="$(relay_state_dir)/locks/slot-$n.lock"
+    if hc_exists "relay-slot-$n"; then continue; fi
+    _hc run --bg --no-parent --rm --no-notify --name "relay-slot-$n" \
+      --label relay=1 --label relay.role=slot -- \
+      "$FLOCK_BIN" -n "$lock" "$SELF" run-slot "$n" >/dev/null 2>&1 || true
+  done
+}
+
+cmd_run_slot() {
+  local n=${1:?} file claim_lock
+  claim_lock="$(relay_state_dir)/locks/claim.lock"
+  queue_init
+  while :; do
+    file=$("$FLOCK_BIN" "$claim_lock" "$SELF" claim) || break
+    [[ -n $file ]] || break
+    job_run "$file"
+  done
+  relay_log "slot $n libre"
+}
+
+cmd_claim() { queue_claim; }
+
+cmd_run_job() {
+  local file=${1:?uso: relay-worker run-job <archivo.job>}
+  queue_init
+  job_run "$file"
+}
+
+cmd_list() {
+  local rows
+  queue_init
+  rows=$(queue_list)
+  if [[ -z $rows ]]; then
+    log_info "no hay jobs en curso ni pendientes"
+    return 0
+  fi
+  { printf 'ESTADO\tJOB\tTIPO\tTICKET\tREPO\tAGENTE\n'; printf '%s\n' "$rows"; } | print_table
+}
+
+cmd_cancel() {
+  local id=${1:?uso: relay-worker cancel <JOB_ID>} f
+  [[ $id =~ ^j[0-9TZ]+-[0-9a-f]{4}$ ]] || die "JOB_ID inválido"
+  for f in "$(queue_dir)"/pending/*-"$id".job; do
+    if [[ -f $f ]]; then
+      mv "$f" "$(queue_dir)/done/$id.job"
+      queue_complete "$id" cancelled
+      log_ok "$id cancelado (estaba pendiente)"
+      return 0
+    fi
+  done
+  [[ -f $(queue_dir)/running/$id.job ]] || die "no hay un job $id en curso ni pendiente"
+  mkdir -p "$(job_dir "$id")"
+  printf 'failed\n' >"$(job_dir "$id")/status"
+  job_log "$id" "cancelado por el humano"
+  log_ok "$id marcado como fallido; el supervisor libera el slot"
+}
+
+cmd_info() {
+  jq -n --arg v "$RELAY_VERSION" --arg n "$(cfg NODE)" --arg r "$(cfg_path WORKSPACES_ROOT)" \
+    '{version: $v, node: $n, workspaces_root: $r}'
+}
+
+cmd_ensure_dir() {
+  local d
+  d=$(ws_root_for "${1:?uso: relay-worker ensure-dir <workspace>}")
+  mkdir -p "$d"
+  printf '%s\n' "$d"
+}
+
+cmd_set_space() {
+  local ws=${1:?} id=${2:?} f t n=0
+  [[ $id =~ ^[A-Za-z0-9]+$ ]] || die "id de space inválido: $id"
+  ws_root_for "$ws" >/dev/null
+  f=$(space_file "$ws")
+  mkdir -p "$(dirname "$f")"
+  printf '%s\n' "$id" >"$f"
+  while IFS= read -r t; do
+    [[ -n $t ]] || continue
+    hc_label "$t" "herdr.space=$id" && n=$((n + 1))
+  done < <(hc_find_live "relay.workspace=$ws")
+  log_ok "space de $ws guardado; $n terminal(es) etiquetada(s)"
+}
+
+main() {
+  config_load_machine
+  local cmd=${1:-help}
+  shift || true
+  case $cmd in
+    -h | --help | help) usage ;;
+    enqueue) cmd_enqueue "$@" ;;
+    drain) cmd_drain ;;
+    run-slot) cmd_run_slot "$@" ;;
+    claim) cmd_claim ;;
+    run-job) cmd_run_job "$@" ;;
+    list) cmd_list ;;
+    cancel) cmd_cancel "$@" ;;
+    info) cmd_info ;;
+    ensure-dir) cmd_ensure_dir "$@" ;;
+    set-space) cmd_set_space "$@" ;;
+    *) die "comando desconocido: $cmd (ver relay-worker help)" ;;
+  esac
+}
+
+main "$@"

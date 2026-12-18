@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Agente falso: registra sus argumentos, hace un commit y cierra con relay finish.
+set -euo pipefail
+printf '%s\n' "$*" >>"${FAKE_HC_DIR:?}/agent.log"
+case ${FAKE_AGENT_MODE:-ok} in
+  ok)
+    echo "trabajo de $RELAY_TICKET" >fake-work.txt
+    git add fake-work.txt
+    git commit -q -m "feat($RELAY_TICKET): trabajo del agente falso"
+    relay finish ok "agente falso listo"
+    ;;
+  exit) exit 0 ;;
+  hang) exec sleep 300 ;;
+esac

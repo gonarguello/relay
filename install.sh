@@ -12,21 +12,33 @@ RELAY_HOME=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 export RELAY_HOME
 # shellcheck source=lib/common.sh
 source "$RELAY_HOME/lib/common.sh"
+# shellcheck source=lib/config.sh
+source "$RELAY_HOME/lib/config.sh"
+# shellcheck source=lib/agents.sh
+source "$RELAY_HOME/lib/agents.sh"
 
 usage() {
   cat <<'EOF'
-Uso: ./install.sh [--node local|remote] [--bin-dir <dir>] [--check]
+Uso: ./install.sh [--node local|remote] [--bin-dir <dir>] [--agents] [--check]
+       ./install.sh --uninstall [--bin-dir <dir>]
 
-  --node      rol de esta máquina (default: local). Se escribe en machine.conf
-              solo si el archivo no existe.
-  --bin-dir   dónde enlazar los comandos (default: ~/.local/bin)
-  --check     solo verifica dependencias; no modifica nada
+  --node       rol de esta máquina (default: local). Se escribe en machine.conf
+               solo si el archivo no existe.
+  --bin-dir    dónde enlazar los comandos (default: ~/.local/bin)
+  --agents     además configura los agentes instalados (Claude, Codex): enlaza las
+               skills de relay y marca WORKSPACES_ROOT como carpeta de confianza.
+               Hace backup (<archivo>.relay-bak.<fecha>) antes de editar.
+  --check      solo verifica dependencias; no modifica nada
+  --uninstall  revierte lo que agregó relay (symlinks, skills, confianza). Conserva
+               machine.conf, el estado y los backups.
 EOF
 }
 
 node=local
 bin_dir="$HOME/.local/bin"
 check_only=0
+with_agents=0
+uninstall=0
 while (($#)); do
   case $1 in
     -h | --help) usage; exit 0 ;;
@@ -35,10 +47,40 @@ while (($#)); do
     --bin-dir) [[ $# -ge 2 ]] || die "--bin-dir requiere un valor"; bin_dir=$2; shift 2 ;;
     --bin-dir=*) bin_dir=${1#*=}; shift ;;
     --check) check_only=1; shift ;;
+    --agents) with_agents=1; shift ;;
+    --uninstall) uninstall=1; shift ;;
     *) die "argumento inesperado: $1" ;;
   esac
 done
 [[ $node == local || $node == remote ]] || die "--node debe ser local o remote"
+
+# --- desinstalación ---------------------------------------------------------------
+if ((uninstall)); then
+  log_head "Desinstalando relay"
+  for dst in "$bin_dir"/*; do
+    if [[ -L $dst && $(readlink "$dst") == "$RELAY_HOME"/bin/* ]]; then
+      rm "$dst"
+      log_ok "quitado $dst"
+    fi
+  done
+  manifest="$(relay_state_dir)/install-manifest"
+  if [[ -f $manifest ]]; then
+    config_load_machine
+    while IFS= read -r line; do
+      case $line in
+        "symlink "*)
+          p=${line#symlink }
+          if [[ -L $p && $(readlink "$p") == "$RELAY_HOME"/* ]]; then rm "$p" && log_ok "quitado $p"; fi
+          ;;
+        claude-*) agent_load claude && agent_unpreflight "$line" && log_ok "revertido: $line" ;;
+        codex-*) agent_load codex && agent_unpreflight "$line" && log_ok "revertido: $line" ;;
+      esac
+    done <"$manifest"
+    rm "$manifest"
+  fi
+  log_info "se conservan $(relay_config_dir) y $(relay_state_dir); borralos a mano si querés"
+  exit 0
+fi
 
 # --- dependencias ---------------------------------------------------------------
 missing=0
@@ -114,5 +156,25 @@ chmod 600 "$conf"
 state=$(relay_state_dir)
 mkdir -p "$state"/{logs,locks,jobs,queue/pending,queue/running,queue/done}
 log_ok "estado en $state"
+
+# --- agentes (opcional) -------------------------------------------------------------
+if ((with_agents)); then
+  log_head "Agentes"
+  config_load_machine
+  RELAY_BACKUP_STAMP=$(date +%Y%m%d-%H%M%S)
+  export RELAY_BACKUP_STAMP
+  ws_root=$(cfg_path WORKSPACES_ROOT)
+  mkdir -p "$ws_root"
+  ws_root=$(cd "$ws_root" && pwd -P)
+  for name in $(agents_available); do
+    agent_load "$name"
+    if ! has_cmd "$AGENT_BIN"; then
+      log_warn "$name: $AGENT_BIN no está instalado; lo salteo"
+      continue
+    fi
+    agent_link_skills
+    agent_preflight "$ws_root"
+  done
+fi
 
 log_ok "relay $RELAY_VERSION instalado"

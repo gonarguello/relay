@@ -1,6 +1,6 @@
 # relay — Documento de diseño
 
-> Estado: v0.3 · 2026-12-18 · F0 (spike) y F1 (núcleo local) completadas — ver §18 y §19
+> Estado: v0.4 · 2026-12-18 · F0, F1 y F2 completadas — ver §18 y §19
 > Alcance: spec de implementación. Lo que acá no está definido no se implementa sin actualizar este documento.
 
 ## 1. Objetivo
@@ -65,7 +65,8 @@
 └── .worktrees/                             ← solo en iris (§9)
 ```
 
-- **Raíz del workspace**: el primer ancestro del cwd que contiene `*-docs/.relay/project.conf`.
+- **Raíz del workspace**: el primer ancestro del cwd que contiene un `*-docs` con `.relay/project.conf` en el árbol de trabajo **o** en `origin/HEAD|main|master`.
+- **Origen de la config**: en local manda el árbol de trabajo (salvo que el checkout esté en una rama sin config). En el nodo remoto se lee **siempre de origin** con `git show` (previo `fetch`): los clones pueden estar compartidos con otro agente en otra rama y relay nunca cambia su checkout.
 - **Identidad entre máquinas**: el nombre de la carpeta (`acme`); la ruta se resuelve con `WORKSPACES_ROOT` de cada máquina.
 - **Repo por alias**: `relay dispatch ACME-12 api` acepta el alias (`api` → `acme-api`) o el nombre completo.
 - **Ramas**: `<tipo>/<TICKET>`, `tipo ∈ BRANCH_TYPES` (default `feat fix`). Misma rama en docs y en cada repo tocado.
@@ -250,8 +251,10 @@ Reglas:
 
 ### 8.2 Drain
 ```
-for n in 1..MAX_WORKERS:  flock -n locks/slot-n.lock relay-worker run-slot n &
+for n in 1..MAX_WORKERS (si no existe la terminal relay-slot-n):
+    hc run --bg --no-parent --rm --name relay-slot-n -- flock -n locks/slot-n.lock relay-worker run-slot n
 ```
+Cada slot es una **terminal hc oculta** (sin `herdr.space`): verificado en F2 que `hc exec` mata a los procesos que deja en segundo plano (`nohup`/`setsid` no sobreviven), mientras que una terminal hc sí. El nombre único `relay-slot-n` más el `flock` impiden dos runners por slot. La toma de jobs se serializa con `locks/claim.lock`.
 `run-slot` toma el job más viejo (`mv` atómico a `running/`), lo ejecuta y repite hasta vaciar `pending/`. Un ticket nunca tiene dos jobs en `running/`. Disparadores: `enqueue`, fin de job, `relay-poll.timer`.
 
 ### 8.3 Lanzamiento del agente
@@ -315,7 +318,7 @@ El worker hace `hc wait <t> --timeout 300` en un loop (una espera por iteración
 ## 9. Worktrees (iris)
 
 ```
-<WORKSPACES_ROOT>/<proyecto>/<repo>/                    ← clon principal, siempre en BASE_BRANCH
+<WORKSPACES_ROOT>/<proyecto>/<repo>/                    ← clon principal (relay no cambia su checkout; puede estar compartido)
 <WORKSPACES_ROOT>/<proyecto>/.worktrees/<repo>/<TICKET> ← worktree por ticket (código y docs)
 ```
 
@@ -558,7 +561,7 @@ iris: 15 GB RAM, 4 cores. `MAX_WORKERS=2` por defecto; review y fix ocupan slot.
 
 | # | Verificar | Fase | Si falla |
 |---|---|---|---|
-| V9 | Pre-confiar `<WORKSPACES_ROOT>` cubre los worktrees (Claude y Codex) | F2 | auto-trust por pantalla (ya diseñado) |
+| V9 | Pre-confiar `<WORKSPACES_ROOT>` cubre los worktrees (Claude y Codex) | F2 | ⚠ En el E2E igual apareció un diálogo que auto-trust resolvió (`down enter`), sin registrar cuál. Desde v0.4 el log guarda el estado/mensaje del diálogo. Si es el de confianza: el adaptador pre-confía cada worktree antes de lanzar (`agent_trust_path`). |
 | V10 | `codex resume <id> "<prompt>"` interactivo con contexto | F3 | sesión nueva con docs |
 | V11 | `hc label` posterior hace visible una terminal oculta | F2 | relanzar con label al abrir el space |
 | V12 | Elegir opción de `AskUserQuestion` con varias preguntas en un mismo diálogo | F3 | pedir a Claude una pregunta por diálogo (skill) |
@@ -569,12 +572,20 @@ iris: 15 GB RAM, 4 cores. `MAX_WORKERS=2` por defecto; review y fix ocupan slot.
 |---|---|---|
 | ~~F0~~ | Spike | ✔ §18 |
 | ~~F1~~ | `lib/{common,config,workspace,git,gh}`, `relay setup/init/branch/sync/status` (local), `install.sh`, 38 tests bats + shellcheck | ✔ 2026-12-18 · pasa en macOS (bash 5.3) y en iris (Linux) |
+| ~~F2~~ | ver fila siguiente | ✔ 2026-12-18 · 71 tests (fakes de hc/herdr-app/agente) + E2E real: ACME-200 en un proyecto real implementado por Claude en iris, visto en vivo en herdr-app, pregunta de negocio respondida desde la ventana, tests del proyecto 1163/1163, `relay finish ok` pusheó `feat/ACME-200` |
 | F2 | `lib/{queue,hc,agents}`, `relay-worker`, `dispatch`, `finish`, `view`, prompts, `relay-protocol`, auto-trust | Un ticket real se implementa en iris y se ve en vivo desde la Mac |
 | F3 | Preguntas (`AskUserQuestion` + `relay-ask`), `reply`, park/resume, `relay-bot` + systemd | Pregunta respondida en caliente desde Telegram y desde la Mac; timeout → parked → reply → resume con contexto |
 | F4 | `switch-remote/local`, `pack-context`, `relay-handover`, WIP | Ida y vuelta Mac↔iris sin perder cambios ni contexto |
 | F5 | `relay pr`, loop self, `adversarial-review`, `pr-resolve-comments`, `followup-tickets`, `merge()`, need-input | PR de prueba recorre LGTM, MINOR→tickets, MAJOR→need-input |
 | F6 | Modo other + `relay-poll.timer` | Review humano real dispara fix y merge |
 | F7 | Hardening: rotación de logs, `relay doctor`, docs de uso | — |
+
+## 19.1 Aprendizajes de F2 (E2E real)
+
+- **Pregunta en la ventana**: Claude usó `AskUserQuestion`; el worker la registró (`blocked/question` con el texto y opciones) y el humano la respondió en la tab de herdr-app. El agente siguió en caliente. Confirma D1 sin Telegram.
+- **Dependencias del worktree**: un worktree nuevo no tiene `node_modules`; el agente lo resolvió solo y corrió la suite (1163 tests). Pendiente evaluar `WORKTREE_SETUP_CMD` en project.conf (p. ej. `npm ci`) para no depender del criterio del agente ni repetir instalaciones.
+- **Validación vacía**: con `VALIDATE_*` vacío, `relay finish` avisa y no valida. Para el review loop (F5) conviene que cada proyecto lo defina.
+- **Ruido de push**: GitHub imprime "Create a pull request…" en cada push nuevo; se filtra en F7.
 
 ## 20. Fuera de alcance (v1)
 

@@ -210,7 +210,7 @@ job_supervise() {
     fi
     keys=$(agent_startup_dialog "$tsv" "$(hc_screen "$term")")
     if [[ -n $keys ]]; then
-      job_log "$id" "diálogo conocido → teclas: $keys"
+      job_log "$id" "diálogo conocido (${status}${kind:+/$kind}${msg:+: $msg}) → teclas: $keys"
       # shellcheck disable=SC2086 # las teclas van como argumentos separados
       hc_keys "$term" $keys
       sleep 2

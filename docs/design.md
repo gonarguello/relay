@@ -1,6 +1,6 @@
 # relay — Documento de diseño
 
-> Estado: v0.6 · 2026-12-18 · F0–F3 completadas; F4 (cambio de máquina con handover y WIP) implementada, falta el E2E — ver §10.7–§11 y §19
+> Estado: v0.6 · 2026-12-18 · F0–F4 completadas (F4: cambio de máquina con handover y WIP) — ver §10.7–§11 y §19.3 — ver §10.7–§11 y §19
 > Alcance: spec de implementación. Lo que acá no está definido no se implementa sin actualizar este documento.
 
 ## 1. Objetivo
@@ -620,7 +620,7 @@ iris: 15 GB RAM, 4 cores. `MAX_WORKERS=2` por defecto; review y fix ocupan slot.
 | ~~F2~~ | ver fila siguiente | ✔ 2026-12-18 · 71 tests (fakes de hc/herdr-app/agente) + E2E real: ACME-200 en un proyecto real implementado por Claude en iris, visto en vivo en herdr-app, pregunta de negocio respondida desde la ventana, tests del proyecto 1163/1163, `relay finish ok` pusheó `feat/ACME-200` |
 | F2 | `lib/{queue,hc,agents}`, `relay-worker`, `dispatch`, `finish`, `view`, prompts, `relay-protocol`, auto-trust | Un ticket real se implementa en iris y se ve en vivo desde la Mac |
 | F3 | Preguntas (`AskUserQuestion` + `relay-ask`), `reply`, park/resume, `relay-bot` + systemd | Pregunta respondida en caliente desde Telegram y desde la Mac; timeout → parked → reply → resume con contexto · ✔ 2026-12-18 · 98 tests (fakes de hc, agente y API de Telegram) + E2E en sandbox (§19.2) |
-| F4 | `switch-remote/local`, `pack-context`, `relay-handover`, WIP | Ida y vuelta Mac↔iris sin perder cambios ni contexto · implementada 2026-12-18 · 108 tests (dos "máquinas" con hc falsos separados); E2E real pendiente |
+| F4 | `switch-remote/local`, `pack-context`, `relay-handover`, WIP | Ida y vuelta Mac↔iris sin perder cambios ni contexto · ✔ 2026-12-18 · 109 tests (dos "máquinas" con hc falsos separados) + E2E real en sandbox (§19.3) |
 | F5 | `relay pr`, loop self, `adversarial-review`, `pr-resolve-comments`, `followup-tickets`, `merge()`, need-input | PR de prueba recorre LGTM, MINOR→tickets, MAJOR→need-input |
 | F6 | Modo other + `relay-poll.timer` | Review humano real dispara fix y merge |
 | F7 | Hardening: rotación de logs, `relay doctor`, docs de uso | — |
@@ -652,6 +652,21 @@ Sandbox en iris (`sbx`: docs + app con remotes bare locales, sin GitHub), ticket
 - **hc no incrementa `turn` en Codex** cuando recibe input: la respuesta en la ventana de `relay-ask` se detecta por "estaba esperando y volvió a trabajar sin entrega de relay".
 - **`read` con IFS=TAB junta campos vacíos** (TAB es espacio para bash): el estado de hc usa `\x1f`.
 - Sin diálogos de arranque en worktrees nuevos: el pre-trust de `install --agents` alcanza (V9).
+
+## 19.3 Aprendizajes de F4 (E2E Mac ↔ iris en sandbox)
+
+Sandbox `sbx` clonado también en la Mac (origin por ssh a los remotes bare de iris), Claude en ambos nodos:
+
+| Caso | Resultado |
+|---|---|
+| SBX-9: `relay resume` local → `switch-remote` con el agente trabajando | ✔ handover del agente con commits, decisiones y próximos pasos; iris retomó desde el handover y cerró `finished` |
+| SBX-11: iris con una pregunta nativa pendiente y 3 archivos sin commitear → `switch-local` | ✔ pregunta `closed`, `esc`, handover en 12 s, WIP en `relay-wip`, job `switched`; en la Mac el WIP quedó sin commitear y el agente local siguió (volvió a preguntar) |
+| SBX-11: agente local bloqueado en la pregunta, con WIP → `switch-remote` | ✔ iris restauró el WIP, preguntó de nuevo, `relay reply SBX-11 2` desde la Mac, commit y `finished` |
+
+- **Los agentes son rápidos**: tareas chicas terminan antes de que el humano cambie de máquina (SBX-9 cerró con `finish ok`, SBX-10 terminó antes del switch). El WIP real aparece sobre todo cuando el agente espera una respuesta o se lo interrumpe.
+- **`hc ls` en la Mac lista también las terminales de iris** (`iris/tN`): sin filtrar, `switch-local` creía que ya había un agente local. Las búsquedas de relay ignoran direcciones con `máquina/`.
+- **El diálogo de `AskUserQuestion` cambió** (Claude 2.1.33x en la Mac): descripciones bajo cada opción y una opción "Chat about this" **después** de "Type something". `agent_answer_native` ya no asume que "Type something" es la última.
+- Una vez, iris reportó `blocked (permission)` con bypass activo y se resolvió solo; no se pudo ver cuál era. Pendiente de observar.
 
 ## 20. Fuera de alcance (v1)
 

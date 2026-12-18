@@ -19,7 +19,7 @@ source "$RELAY_HOME/lib/agents.sh"
 
 usage() {
   cat <<'EOF'
-Uso: ./install.sh [--node local|remote] [--bin-dir <dir>] [--agents] [--check]
+Uso: ./install.sh [--node local|remote] [--bin-dir <dir>] [--agents] [--bot] [--check]
        ./install.sh --uninstall [--bin-dir <dir>]
 
   --node       rol de esta máquina (default: local). Se escribe en machine.conf
@@ -28,6 +28,8 @@ Uso: ./install.sh [--node local|remote] [--bin-dir <dir>] [--agents] [--check]
   --agents     además configura los agentes instalados (Claude, Codex): enlaza las
                skills de relay y marca WORKSPACES_ROOT como carpeta de confianza.
                Hace backup (<archivo>.relay-bak.<fecha>) antes de editar.
+  --bot        (solo remoto, Linux) instala y arranca el servicio systemd --user
+               relay-bot. Requiere TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID en machine.conf
   --check      solo verifica dependencias; no modifica nada
   --uninstall  revierte lo que agregó relay (symlinks, skills, confianza). Conserva
                machine.conf, el estado y los backups.
@@ -38,6 +40,7 @@ node=local
 bin_dir="$HOME/.local/bin"
 check_only=0
 with_agents=0
+with_bot=0
 uninstall=0
 while (($#)); do
   case $1 in
@@ -48,11 +51,14 @@ while (($#)); do
     --bin-dir=*) bin_dir=${1#*=}; shift ;;
     --check) check_only=1; shift ;;
     --agents) with_agents=1; shift ;;
+    --bot) with_bot=1; shift ;;
     --uninstall) uninstall=1; shift ;;
     *) die "argumento inesperado: $1" ;;
   esac
 done
 [[ $node == local || $node == remote ]] || die "--node debe ser local o remote"
+if ((with_bot)) && [[ $node != remote ]]; then die "--bot es solo para el nodo remoto (--node remote)"; fi
+unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 
 # --- desinstalación ---------------------------------------------------------------
 if ((uninstall)); then
@@ -74,6 +80,12 @@ if ((uninstall)); then
           ;;
         claude-*) agent_load claude && agent_unpreflight "$line" && log_ok "revertido: $line" ;;
         codex-*) agent_load codex && agent_unpreflight "$line" && log_ok "revertido: $line" ;;
+        "systemd relay-bot")
+          systemctl --user disable --now relay-bot.service >/dev/null 2>&1 || true
+          rm -f "$unit_dir/relay-bot.service"
+          systemctl --user daemon-reload >/dev/null 2>&1 || true
+          log_ok "servicio relay-bot quitado"
+          ;;
       esac
     done <"$manifest"
     rm "$manifest"
@@ -175,6 +187,30 @@ if ((with_agents)); then
     agent_link_skills
     agent_preflight "$ws_root"
   done
+fi
+
+# --- bot de Telegram (opcional, remoto) ----------------------------------------------
+if ((with_bot)); then
+  log_head "relay-bot (systemd --user)"
+  has_cmd systemctl || die "no hay systemctl: el servicio del bot requiere systemd"
+  config_load_machine
+  mkdir -p "$unit_dir"
+  render_template "$RELAY_HOME/templates/systemd/relay-bot.service" \
+    BIN_DIR "$(cd "$bin_dir" && pwd -P)" PATH "$PATH" >"$unit_dir/relay-bot.service"
+  manifest_add "systemd relay-bot"
+  systemctl --user daemon-reload
+  log_ok "unidad en $unit_dir/relay-bot.service"
+  if [[ -z $(cfg TELEGRAM_BOT_TOKEN) || -z $(cfg TELEGRAM_CHAT_ID) ]]; then
+    log_warn "faltan TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID en $conf: completalos (relay-bot chat-id ayuda)"
+    log_warn "y después: systemctl --user enable --now relay-bot"
+  else
+    systemctl --user enable relay-bot.service >/dev/null 2>&1
+    systemctl --user restart relay-bot.service
+    log_ok "relay-bot activo (logs: journalctl --user -u relay-bot)"
+  fi
+  if has_cmd loginctl && [[ $(loginctl show-user "$USER" -p Linger --value 2>/dev/null) != yes ]]; then
+    log_warn "sin linger, el bot se detiene al cerrar sesión: sudo loginctl enable-linger $USER"
+  fi
 fi
 
 log_ok "relay $RELAY_VERSION instalado"

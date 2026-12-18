@@ -1,0 +1,15 @@
+# relay-bot — bot de Telegram del nodo remoto. Lo instala: ./install.sh --node remote --bot
+[Unit]
+Description=relay-bot (Telegram para relay)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart={{BIN_DIR}}/relay-bot run
+Environment="PATH={{PATH}}"
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

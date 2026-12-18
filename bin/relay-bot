@@ -1,0 +1,311 @@
+#!/usr/bin/env bash
+# relay-bot — bot de Telegram del nodo remoto (docs/design.md §14).
+# Entrada: long-polling de getUpdates. Salida: notificaciones que deja el worker en notify/.
+# Seguridad: solo atiende TELEGRAM_CHAT_ID; nada de lo que llega se ejecuta en un shell
+# (todo va como argumentos a relay-worker, validado antes).
+set -Eeuo pipefail
+
+_relay_resolve_home() {
+  local src=${BASH_SOURCE[0]} dir
+  while [[ -L $src ]]; do
+    dir=$(cd -P "$(dirname "$src")" && pwd)
+    src=$(readlink "$src")
+    if [[ $src != /* ]]; then src=$dir/$src; fi
+  done
+  cd -P "$(dirname "$src")/.." && pwd
+}
+RELAY_HOME=${RELAY_HOME:-$(_relay_resolve_home)}
+export RELAY_HOME
+
+# shellcheck source=lib/common.sh
+source "$RELAY_HOME/lib/common.sh"
+# shellcheck source=lib/config.sh
+source "$RELAY_HOME/lib/config.sh"
+# shellcheck source=lib/hc.sh
+source "$RELAY_HOME/lib/hc.sh"
+# shellcheck source=lib/ask.sh
+source "$RELAY_HOME/lib/ask.sh"
+
+export RELAY_CMD=bot
+export NO_COLOR=1
+TG_API=${RELAY_TELEGRAM_API:-https://api.telegram.org}
+CURL_BIN=${RELAY_CURL_BIN:-curl}
+WORKER="$RELAY_HOME/bin/relay-worker"
+TOKEN='' CHAT_ID=''
+
+usage() {
+  cat <<'EOF'
+relay-bot — Telegram para el nodo remoto
+
+  run        loop del bot (lo corre el servicio systemd relay-bot)
+  chat-id    muestra los chats que le escribieron al bot (para configurar TELEGRAM_CHAT_ID)
+  test       envía un mensaje de prueba a TELEGRAM_CHAT_ID
+  flush      envía las notificaciones pendientes y sale
+  poll       procesa los mensajes recibidos una vez y sale
+
+Config en machine.conf (chmod 600): TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID.
+EOF
+}
+
+bot_dir() { printf '%s/bot' "$(relay_state_dir)"; }
+
+load_token() {
+  TOKEN=$(cfg TELEGRAM_BOT_TOKEN)
+  [[ -n $TOKEN ]] || die "falta TELEGRAM_BOT_TOKEN en $(machine_conf_path)"
+  [[ $TOKEN =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] || die "TELEGRAM_BOT_TOKEN con formato inválido"
+}
+
+load_chat() {
+  CHAT_ID=$(cfg TELEGRAM_CHAT_ID)
+  [[ -n $CHAT_ID ]] || die "falta TELEGRAM_CHAT_ID (obtenelo con: relay-bot chat-id)"
+  [[ $CHAT_ID =~ ^-?[0-9]+$ ]] || die "TELEGRAM_CHAT_ID inválido"
+}
+
+# tg <método> [json] → .result. El token viaja en un archivo de config de curl (no en argv).
+# Sale 1 si no hubo conexión (reintentar) y 2 si Telegram rechazó el pedido (no reintentar).
+tg() {
+  local method=$1 body=${2:-'{}'} out
+  out=$("$CURL_BIN" -sS --max-time "${TG_MAX_TIME:-30}" \
+    -K <(printf 'url = "%s/bot%s/%s"\n' "$TG_API" "$TOKEN" "$method") \
+    -H 'Content-Type: application/json' --data-binary "$body" 2>/dev/null) || return 1
+  if [[ $(jq -r '.ok // false' <<<"$out" 2>/dev/null) != true ]]; then
+    relay_log "bot: telegram $method rechazado: $(jq -r '.description // "respuesta inválida"' <<<"$out" 2>/dev/null)"
+    return 2
+  fi
+  jq -c '.result' <<<"$out"
+}
+
+# send <texto> [reply_to] [reply_markup-json] → message_id
+send() {
+  local text=$1 reply_to=${2:-} markup=${3:-null} body
+  ((${#text} <= 4000)) || text="…${text: -3990}"
+  body=$(jq -nc --arg c "$CHAT_ID" --arg t "$text" --arg r "$reply_to" --argjson m "$markup" \
+    '{chat_id: ($c | tonumber), text: $t, disable_web_page_preview: true}
+     + (if $r != "" then {reply_parameters: {message_id: ($r | tonumber), allow_sending_without_reply: true}} else {} end)
+     + (if $m != null then {reply_markup: $m} else {} end)')
+  tg sendMessage "$body" | jq -r '.message_id'
+}
+
+# --- salida: notificaciones -----------------------------------------------------------
+
+msgmap_file() { printf '%s/msgmap.json' "$(bot_dir)"; }
+msgmap_get() { jq -r "$1 // empty" "$(msgmap_file)" 2>/dev/null || true; }
+msgmap_set() { # <filtro> [args jq…] — solo lo escribe el loop de salida
+  local f filter=$1
+  shift
+  f=$(msgmap_file)
+  [[ -f $f ]] || echo '{"msgs":{},"asks":{}}' >"$f"
+  jq "$@" "$filter" "$f" | write_atomic "$f"
+}
+
+send_notification() { # <archivo> → 0 enviado o descartable, 1 reintentar
+  local f=$1 n type ticket text ask q markup mid rc=0 base
+  n=$(<"$f")
+  type=$(jq -r .type <<<"$n")
+  ticket=$(jq -r .ticket <<<"$n")
+  text=$(jq -r .text <<<"$n")
+  ask=$(jq -r '.ask_id // empty' <<<"$n")
+  case $type in
+    question)
+      q=$(ask_find "$ask" 2>/dev/null || true)
+      [[ -n $q ]] || return 0
+      base="❓ $ticket pregunta:"$'\n\n'"$(jq -r .question <<<"$q")"$'\n\n'"Respondé con un botón o contestando a este mensaje."
+      markup=$(jq -c --arg a "$ask" '.options | to_entries
+        | if length == 0 then null
+          else {inline_keyboard: [.[] | [{text: (.value[0:60]), callback_data: "a|\($a)|\(.key)"}]]} end' <<<"$q")
+      mid=$(send "$base" '' "$markup") || return $(($? == 2 ? 0 : 1))
+      # shellcheck disable=SC2016 # variables de jq
+      msgmap_set '.msgs[$m] = {ask: $a, ticket: $t} | .asks[$a] = {msg: $m, text: $b}' \
+        --arg m "$mid" --arg a "$ask" --arg t "$ticket" --arg b "$base"
+      ;;
+    resolved)
+      mid=$(msgmap_get ".asks[\"$ask\"].msg")
+      if [[ -n $mid ]]; then
+        base=$(msgmap_get ".asks[\"$ask\"].text")
+        tg editMessageText "$(jq -nc --arg c "$CHAT_ID" --arg m "$mid" --arg t "$base"$'\n\n'"→ $text" \
+          '{chat_id: ($c | tonumber), message_id: ($m | tonumber), text: $t}')" >/dev/null || rc=$?
+      else
+        send "$ticket: $text" >/dev/null || rc=$?
+      fi
+      ((rc != 1)) || return 1
+      ;;
+    error) send "⚠️ $ticket: $text" >/dev/null || { (($? == 2)) || return 1; } ;;
+    *) send "$ticket: $text" >/dev/null || { (($? == 2)) || return 1; } ;;
+  esac
+  return 0
+}
+
+flush_once() {
+  local f
+  for f in "$(notify_dir)"/*.json; do
+    [[ -f $f ]] || continue
+    if send_notification "$f"; then rm -f "$f"; else return 1; fi
+  done
+}
+
+# --- entrada: mensajes y botones ------------------------------------------------------
+
+# Saca el símbolo inicial de los mensajes de log (✔, ✖, ⚠…).
+plain() { sed 's/^[^[:alnum:]]* //'; }
+
+do_reply() { # <ticket> <texto> <ask_id|''> <message_id para contestar>
+  local ticket=$1 text=$2 ask=$3 mid=$4 out
+  local -a args=(reply --via telegram)
+  if [[ -n $ask ]]; then args+=(--ask "$ask"); fi
+  if out=$("$WORKER" "${args[@]}" "$ticket" "$text" 2>&1); then
+    send "$(plain <<<"$out")" "$mid" >/dev/null || true
+  else
+    send "No se pudo: $(plain <<<"$out")" "$mid" >/dev/null || true
+  fi
+}
+
+bot_help() {
+  cat <<'EOF'
+relay-bot
+• Contestá (reply) a una pregunta, o tocá una opción, para responderle al agente.
+/status — jobs en curso y preguntas pendientes
+/reply TICKET texto — responde la pregunta del ticket
+/logs TICKET — últimas líneas de la terminal del agente
+EOF
+}
+
+do_command() { # <texto> <message_id>
+  local text=$1 mid=$2 cmd rest ticket out
+  cmd=${text%% *}
+  cmd=${cmd%%@*}
+  rest=''
+  if [[ $text == *" "* ]]; then rest=${text#* }; fi
+  case $cmd in
+    /start | /help) send "$(bot_help)" "$mid" >/dev/null ;;
+    /status)
+      out=$("$WORKER" list 2>&1 || true)
+      out+=$'\n\n'"Preguntas pendientes:"$'\n'"$("$WORKER" asks 2>/dev/null | awk -F'\t' '{print "• " $2 ": " $3}')"
+      send "$out" "$mid" >/dev/null
+      ;;
+    /reply)
+      ticket=${rest%% *}
+      ticket_valid "$ticket" && [[ $rest == *" "* ]] || { send "Uso: /reply TICKET texto" "$mid" >/dev/null; return 0; }
+      do_reply "$ticket" "${rest#* }" '' "$mid"
+      ;;
+    /logs)
+      ticket=${rest%% *}
+      ticket_valid "$ticket" || { send "Uso: /logs TICKET" "$mid" >/dev/null; return 0; }
+      out=$(hc_tail "$(tr '[:upper:]' '[:lower:]' <<<"$ticket")" 30 | sed -e 's/[[:space:]]*$//' | grep -v '^$' || true)
+      send "${out:-No hay una terminal viva para $ticket.}" "$mid" >/dev/null
+      ;;
+    *) send "Comando desconocido. /help" "$mid" >/dev/null ;;
+  esac
+}
+
+handle_update() { # <update-json>
+  local u=$1 chat data cbid ask idx q opt mid text reply_to ticket
+  chat=$(jq -r '(.message.chat.id // .callback_query.message.chat.id // empty) | tostring' <<<"$u")
+  if [[ $chat != "$CHAT_ID" ]]; then
+    relay_log "bot: mensaje de un chat no autorizado ($chat) ignorado"
+    return 0
+  fi
+  if [[ $(jq -r 'has("callback_query")' <<<"$u") == true ]]; then
+    data=$(jq -r '.callback_query.data // ""' <<<"$u")
+    cbid=$(jq -r '.callback_query.id' <<<"$u")
+    mid=$(jq -r '.callback_query.message.message_id' <<<"$u")
+    tg answerCallbackQuery "$(jq -nc --arg i "$cbid" '{callback_query_id: $i}')" >/dev/null || true
+    [[ $data =~ ^a\|(j[0-9TZ]+-[0-9a-f]{4}-[0-9]+)\|([0-9]{1,2})$ ]] || return 0
+    ask=${BASH_REMATCH[1]} idx=${BASH_REMATCH[2]}
+    q=$(ask_find "$ask" 2>/dev/null || true)
+    [[ -n $q ]] || { send "Esa pregunta ya no existe." "$mid" >/dev/null; return 0; }
+    opt=$(jq -r --argjson i "$idx" '.options[$i] // empty' <<<"$q")
+    ticket=$(jq -r .ticket <<<"$q")
+    [[ -n $opt ]] && ticket_valid "$ticket" || return 0
+    do_reply "$ticket" "$opt" "$ask" "$mid"
+    return 0
+  fi
+  text=$(jq -r '.message.text // empty' <<<"$u")
+  mid=$(jq -r '.message.message_id' <<<"$u")
+  [[ -n $text ]] || return 0
+  reply_to=$(jq -r '.message.reply_to_message.message_id // empty' <<<"$u")
+  if [[ -n $reply_to ]]; then
+    ask=$(msgmap_get ".msgs[\"$reply_to\"].ask")
+    ticket=$(msgmap_get ".msgs[\"$reply_to\"].ticket")
+    if [[ -n $ask ]] && ticket_valid "$ticket"; then
+      do_reply "$ticket" "$text" "$ask" "$mid"
+      return 0
+    fi
+  fi
+  if [[ $text == /* ]]; then do_command "$text" "$mid"; return 0; fi
+  send "Para responder una pregunta, contestá (reply) a su mensaje. /help" "$mid" >/dev/null
+}
+
+poll_once() { # <timeout-s>
+  local timeout=$1 offset res u id f
+  f="$(bot_dir)/offset"
+  offset=$(cat "$f" 2>/dev/null || echo 0)
+  [[ $offset =~ ^[0-9]+$ ]] || offset=0
+  res=$(TG_MAX_TIME=$((timeout + 15)) tg getUpdates \
+    "$(jq -nc --argjson o "$offset" --argjson t "$timeout" \
+      '{offset: $o, timeout: $t, allowed_updates: ["message", "callback_query"]}')") || return 1
+  while IFS= read -r u; do
+    [[ -n $u ]] || continue
+    id=$(jq -r .update_id <<<"$u")
+    # el offset avanza antes de procesar: un update que rompe el bot no se repite para siempre
+    printf '%s\n' $((id + 1)) | write_atomic "$f"
+    handle_update "$u" || relay_log "bot: error procesando el update $id"
+  done < <(jq -c '.[]' <<<"$res")
+}
+
+# --- comandos ---------------------------------------------------------------------------
+
+cmd_run() {
+  load_token
+  load_chat
+  mkdir -p "$(bot_dir)" "$(notify_dir)"
+  relay_log "bot: iniciado"
+  (
+    while :; do
+      flush_once || true
+      sleep "${RELAY_BOT_FLUSH_INTERVAL:-2}"
+    done
+  ) &
+  local out_pid=$!
+  trap 'kill "$out_pid" 2>/dev/null || true' EXIT
+  while :; do
+    kill -0 "$out_pid" 2>/dev/null || die "el loop de salida terminó"
+    poll_once 50 || sleep 5
+  done
+}
+
+cmd_chat_id() {
+  load_token
+  local res
+  res=$(tg getUpdates '{"timeout": 0}') || die "no pude consultar a Telegram (¿token correcto?)"
+  if [[ $(jq 'length' <<<"$res") == 0 ]]; then
+    log_info "el bot no tiene mensajes: escribile algo desde Telegram y volvé a correr esto"
+    return 0
+  fi
+  jq -r '[.[] | (.message // .callback_query.message) | select(. != null) | .chat]
+         | unique_by(.id) | .[] | "\(.id)\t\(.first_name // .title // "")\t@\(.username // "-")"' <<<"$res"
+}
+
+cmd_test() {
+  load_token
+  load_chat
+  send "relay-bot conectado en $(hostname -s 2>/dev/null || hostname) ✅" >/dev/null ||
+    die "Telegram rechazó el mensaje (revisá el chat id)"
+  log_ok "mensaje enviado"
+}
+
+main() {
+  config_load_machine
+  local cmd=${1:-help}
+  shift || true
+  case $cmd in
+    -h | --help | help) usage ;;
+    run) cmd_run ;;
+    chat-id) cmd_chat_id ;;
+    test) cmd_test ;;
+    flush) load_token; load_chat; mkdir -p "$(bot_dir)"; flush_once ;;
+    poll) load_token; load_chat; mkdir -p "$(bot_dir)"; poll_once "${1:-0}" ;;
+    *) die "comando desconocido: $cmd (ver relay-bot help)" ;;
+  esac
+}
+
+main "$@"

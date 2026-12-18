@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# relay-ask "<pregunta>" [opción…] — el agente le pregunta algo de negocio al humano.
+# No bloquea: registra la pregunta y le pide al agente que termine su turno. relay le avisa
+# al humano (Telegram en el nodo remoto) y le entrega la respuesta como un mensaje nuevo.
+set -Eeuo pipefail
+
+_relay_resolve_home() {
+  local src=${BASH_SOURCE[0]} dir
+  while [[ -L $src ]]; do
+    dir=$(cd -P "$(dirname "$src")" && pwd)
+    src=$(readlink "$src")
+    if [[ $src != /* ]]; then src=$dir/$src; fi
+  done
+  cd -P "$(dirname "$src")/.." && pwd
+}
+RELAY_HOME=${RELAY_HOME:-$(_relay_resolve_home)}
+
+# shellcheck source=lib/common.sh
+source "$RELAY_HOME/lib/common.sh"
+# shellcheck source=lib/config.sh
+source "$RELAY_HOME/lib/config.sh"
+# shellcheck source=lib/ask.sh
+source "$RELAY_HOME/lib/ask.sh"
+
+usage() {
+  cat <<'EOF'
+Uso: relay-ask "<pregunta>" [opción…]
+
+Registra una pregunta de negocio para el humano y vuelve enseguida. Después de llamarlo,
+terminá tu turno sin hacer nada más: la respuesta llega como un mensaje nuevo. Si nadie
+responde a tiempo, relay te pide estacionar el ticket.
+
+  pregunta   una sola pregunta concreta, con el contexto mínimo para responderla
+  opción     alternativas posibles (el humano también puede responder otra cosa)
+EOF
+}
+
+main() {
+  case ${1:-} in
+    -h | --help) usage; return 0 ;;
+    '') usage >&2; exit 2 ;;
+  esac
+  local question=$1 job=${RELAY_JOB_ID:-} ticket=${RELAY_TICKET:-} id
+  shift
+  ((${#question} <= 2000)) || die "la pregunta es demasiado larga (máx. 2000 caracteres)"
+  if [[ -z $job ]]; then
+    echo "No estás dentro de un job de relay: hacé la pregunta en tu respuesta al humano y terminá el turno."
+    return 0
+  fi
+  [[ $job =~ $JOB_ID_RE ]] || die "RELAY_JOB_ID inválido"
+  ticket_valid "$ticket" || die "RELAY_TICKET inválido"
+  config_load_machine
+  if ! id=$(ask_create "$job" "$ticket" relay-ask "$question" "$@"); then
+    echo "Ya hay una pregunta tuya esperando respuesta. Terminá tu turno y esperá."
+    return 0
+  fi
+  relay_log "ask $ticket $id: $question"
+  echo "Pregunta registrada ($id). Terminá tu turno ahora, sin hacer nada más: la respuesta del humano te va a llegar como un mensaje nuevo."
+}
+
+main "$@"

@@ -49,11 +49,13 @@ Workspace
   status [--remote]           estado de repos y tickets (y la cola del nodo remoto)
 
 Nodo remoto
-  dispatch <TICKET> <repo> [agente]   delega la implementación al nodo remoto
+  dispatch <TICKET> [agente]  delega la implementación al nodo remoto
+  reply <TICKET> "<texto>"    responde la pregunta del agente (en caliente o estacionado)
   view                        muestra los jobs remotos en herdr-app (space relay-<ws>)
 
 Agentes
   finish ok|parked|failed ["resumen"] lo llama el agente al terminar su tarea
+  relay-ask "<pregunta>" [opción…]    el agente le pregunta algo al humano (no bloquea)
 
 Opciones globales
   -h, --help                  esta ayuda

@@ -40,6 +40,13 @@ agent_discover_session() {
   return 1
 }
 
+# agent_session_exists <session_id> <cwd> — ¿hay rollout de esa sesión en este nodo?
+agent_session_exists() {
+  local dir="${CODEX_HOME:-$HOME/.codex}/sessions"
+  [[ $1 =~ ^[0-9a-f-]{36}$ && -d $dir ]] || return 1
+  [[ -n $(find "$dir" -name "rollout-*-$1.jsonl" -print -quit 2>/dev/null) ]]
+}
+
 agent_startup_dialog() {
   local screen=$2
   if [[ $screen == *"Trust this folder?"* && $screen == *"Trust and continue"* ]]; then

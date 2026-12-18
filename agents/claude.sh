@@ -37,6 +37,50 @@ agent_startup_dialog() {
   fi
 }
 
+# agent_session_exists <session_id> <cwd> — ¿hay transcript de esa sesión en este nodo?
+agent_session_exists() {
+  local dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects"
+  [[ $1 =~ ^[0-9a-f-]{36}$ && -d $dir ]] || return 1
+  [[ -n $(find "$dir" -maxdepth 2 -name "$1.jsonl" -print -quit 2>/dev/null) ]]
+}
+
+# agent_answer_native <terminal> <ask-json> <texto> — responde el diálogo de AskUserQuestion.
+# Lee las opciones numeradas de la pantalla (la última es "Type something else"): si el texto
+# coincide con una opción (o es su número) la elige; si no, va a la última y lo escribe.
+agent_answer_native() {
+  local t=$1 text=$3 screen line n cur=1 target=0 last=0 i want
+  local re='^[[:space:]]*(❯[[:space:]]*)?([0-9]+)\.[[:space:]]+(.*[^[:space:]])[[:space:]]*$'
+  local -a labels=()
+  screen=$(hc_screen "$t")
+  while IFS= read -r line; do
+    [[ $line =~ $re ]] || continue
+    n=${BASH_REMATCH[2]}
+    if ((n == 1)); then labels=() cur=1; fi   # me quedo con el último bloque numerado
+    labels[n]=${BASH_REMATCH[3]}
+    if [[ -n ${BASH_REMATCH[1]} ]]; then cur=$n; fi
+    last=$n
+  done <<<"$screen"
+  ((last >= 2)) && [[ ${labels[last]} == "Type something"* ]] || return 1
+  want=$(tr '[:upper:]' '[:lower:]' <<<"${text//[[:space:]]/}")
+  for ((i = 1; i < last; i++)); do
+    if [[ $text == "$i" || $want == "$(tr '[:upper:]' '[:lower:]' <<<"${labels[i]//[[:space:]]/}")" ]]; then
+      target=$i
+      break
+    fi
+  done
+  ((target)) || target=$last
+  local -a keys=()
+  for ((i = cur; i < target; i++)); do keys+=(down); done
+  for ((i = cur; i > target; i--)); do keys+=(up); done
+  if ((target < last)); then
+    hc_keys "$t" "${keys[@]}" enter
+  else
+    if ((${#keys[@]})); then hc_keys "$t" "${keys[@]}"; fi
+    sleep 1
+    hc_send --force "$t" "$text"
+  fi
+}
+
 # Preflight (install.sh --agents): confía WORKSPACES_ROOT y pre-acepta la advertencia de bypass.
 agent_preflight() {
   local root=$1 cj="$HOME/.claude.json" settings="$HOME/.claude/settings.json"

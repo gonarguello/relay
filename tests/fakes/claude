@@ -17,6 +17,31 @@ case ${FAKE_AGENT_MODE:-ok} in
     echo '{"state":"done"}' >"$FAKE_HC_DIR/terms/${RELAY_TICKET,,}.status"
     exec sleep 300
     ;;
+  ask | native) # pregunta, espera la respuesta (o el pedido de estacionar) y cierra
+    T=$FAKE_HC_DIR/terms/${RELAY_TICKET,,}
+    if [[ $FAKE_AGENT_MODE == ask ]]; then
+      relay-ask "¿En qué moneda?" ARS USD >>"$FAKE_HC_DIR/agent.ask.out"
+      echo '{"state":"done"}' >"$T.status"
+    else
+      printf '  Ask · Moneda\n  ¿En qué moneda?\n  ❯ 1. ARS\n    2. USD\n    3. Type something else\n' >"$T.screen"
+      echo '{"state":"blocked","kind":"question","msg":"answer: ¿En qué moneda? (ARS · USD)"}' >"$T.status"
+    fi
+    for _ in $(seq 300); do
+      [[ -s $T.sent ]] && break
+      grep -q enter "$T.keys" 2>/dev/null && break
+      sleep 0.2
+    done
+    sleep 0.3
+    if grep -q 'relay finish parked' "$T.sent" 2>/dev/null; then
+      echo "¿En qué moneda?" >"acme-docs/tickets/$RELAY_TICKET/question.md"
+      relay finish parked "esperando moneda"
+    else
+      cat "$T.sent" "$T.keys" >"$FAKE_HC_DIR/agent.answer" 2>/dev/null || true
+      relay finish ok "respondido"
+    fi
+    echo '{"state":"done"}' >"$T.status"
+    exec sleep 300
+    ;;
   exit) exit 0 ;;
   hang) exec sleep 300 ;;
 esac

@@ -1,4 +1,4 @@
-SHELL_FILES := bin/relay bin/relay-worker install.sh $(wildcard lib/*.sh lib/cmd/*.sh agents/*.sh)
+SHELL_FILES := $(wildcard bin/*) install.sh $(wildcard lib/*.sh lib/cmd/*.sh agents/*.sh)
 
 .PHONY: check lint test
 

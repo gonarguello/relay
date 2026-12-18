@@ -53,12 +53,17 @@ case $cmd in
     st=$(term_state "$n")
     status=$(cat "$D/terms/$n.status" 2>/dev/null || echo '{"state":"working"}')
     jq -nc --arg s "$st" --argjson status "$status" --argjson labels "$(cat "$D/terms/$n.labels")" \
-      '{state: $s, status: $status, turn: 1, labels: $labels}'
+      --argjson turn "$(cat "$D/terms/$n.turn" 2>/dev/null || echo 1)" \
+      '{state: $s, status: $status, turn: $turn, labels: $labels}'
     ;;
   read) n=$(resolve "$1") || exit 3; cat "$D/terms/$n.screen" 2>/dev/null || true ;;
   keys) n=$(resolve "$1") || exit 3; shift; echo "$*" >>"$D/terms/$n.keys"; rm -f "$D/terms/$n.status" "$D/terms/$n.screen" ;;
   wait) sleep 0.2 ;;
-  send) : ;;
+  send)
+    [[ $1 == --force ]] && shift
+    n=$(resolve "$1") || exit 3
+    printf '%s\n' "$2" >>"$D/terms/$n.sent"
+    ;;
   kill) n=$(resolve "$1") || exit 0; kill "$(cat "$D/terms/$n.pid")" 2>/dev/null || true ;;
   rm) n=$(resolve "$1") || exit 0; rm -f "$D/terms/$n".* ;;
   label)

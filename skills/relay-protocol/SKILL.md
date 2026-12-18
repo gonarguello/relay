@@ -1,6 +1,6 @@
 ---
 name: relay-protocol
-description: Reglas de trabajo para un agente que implementa un ticket dentro de relay (spec.md en docs, un directorio por ticket con un worktree por repo, preguntas al humano y cierre con `relay finish`). Usar siempre que el prompt pida esta skill o mencione relay, RELAY_TICKET o `relay finish`.
+description: Reglas de trabajo para un agente que implementa un ticket dentro de relay (spec.md en docs, un directorio por ticket con un worktree por repo, preguntas al humano con relay-ask y cierre con `relay finish`). Usar siempre que el prompt pida esta skill o mencione relay, RELAY_TICKET o `relay finish`.
 ---
 
 # Protocolo de relay
@@ -41,12 +41,23 @@ ticket. Decidir qué repos cambian es parte de tu trabajo:
 ## Si algo de negocio es ambiguo
 
 No adivines. Una decisión de negocio (reglas, textos, montos, permisos, comportamiento
-visible) la toma el humano.
+visible) la toma el humano. El humano puede estar lejos: la pregunta le llega al celular.
 
 - Si tu herramienta tiene una forma nativa de preguntar al usuario con opciones, usala con
-  una sola pregunta concreta y opciones claras (más "otra").
-- Si no la tiene, escribí la pregunta como tu último mensaje (contexto breve, la pregunta,
-  las opciones que ves y tu recomendación) y terminá tu turno sin hacer nada más.
+  **una sola pregunta por diálogo**, concreta, con opciones cortas (el humano también puede
+  escribir otra cosa).
+- Si no la tiene, ejecutá:
+
+  ```sh
+  relay-ask "<pregunta concreta con el contexto mínimo>" "<opción 1>" "<opción 2>"
+  ```
+
+  y **terminá tu turno sin hacer nada más**. La respuesta te llega como un mensaje nuevo
+  ("Respuesta del humano a tu pregunta: …").
+- Mientras esperás no sigas trabajando en lo que depende de la respuesta.
+- Si te piden estacionar el ticket porque nadie respondió, seguí esas instrucciones al pie
+  de la letra (`question.md`, WIP commiteado, `relay finish parked`). Cuando llegue la
+  respuesta, relay retoma tu sesión con `answer.md`.
 
 Las decisiones técnicas internas sí las tomás vos: dejalas explicadas en los commits.
 

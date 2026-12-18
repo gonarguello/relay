@@ -25,7 +25,8 @@ agent_load() {
   agent_known "$name" || die "agente desconocido '$name' (disponibles: $(agents_available | paste -sd' ' -))"
   unset AGENT_NAME AGENT_BIN AGENT_HC_APP AGENT_SESSION_MODE AGENT_QUESTION_MODE \
     AGENT_SKILLS_DIR AGENT_INSTRUCTIONS_ALIAS
-  unset -f "${AGENT_REQUIRED_FUNCS[@]}" agent_discover_session 2>/dev/null || true
+  unset -f "${AGENT_REQUIRED_FUNCS[@]}" agent_discover_session agent_answer_native agent_session_exists \
+    2>/dev/null || true
   # shellcheck source=/dev/null
   source "$RELAY_HOME/agents/$name.sh"
   for v in "${AGENT_REQUIRED_VARS[@]}"; do

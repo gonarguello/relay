@@ -187,7 +187,10 @@ flag CLI > `RELAY_*` env > project.conf > machine.conf > default.
 ~/.local/state/relay/
 ├── queue/{pending,running,done}/…job
 ├── locks/slot-<n>.lock
-├── jobs/<jobid>/{status,terminal,session_id,ask.json,answer.json,log}
+├── jobs/<jobid>/{status,result,terminal,agent,session_id,summary,repos,log}
+│   ├── ask.json · answer.json      # pregunta pendiente / respuesta en camino
+│   └── asks/<ask_id>.json          # historial: answered | window | timeout
+├── notify/*.json                   # notificaciones para relay-bot (solo si hay Telegram)
 ├── spaces/<proyecto>            # id del space de herdr-app (solo en iris, lo escribe la Mac)
 ├── bot/{offset,msgmap.json}
 └── logs/relay.log
@@ -374,12 +377,15 @@ Al detectar una pregunta, el worker:
    **Respuesta directa en la ventana**: el humano puede escribir en la tab del agente (es la terminal real). El worker lo detecta cuando el estado pasa a `working` (o `turn` avanza) sin `answer.json`: marca la pregunta como resuelta (`answered_via=window`), cancela el timeout y edita el mensaje de Telegram ("respondida desde la ventana"). Un reply de Telegram que llegue después se rechaza con aviso, nunca se inyecta a un agente que ya siguió.
 5. **Timeout** → si está en el diálogo de `AskUserQuestion`: `hc keys <t> esc`. Luego `hc send <t> "<prompt park>"`: el agente escribe `tickets/<T>/question.md`, commitea el WIP y llama `relay finish parked`. El worker pushea docs y código, cierra el agente, guarda `session_id` y libera el slot.
 
+**Implementación (F3):** un solo escritor por terminal: el supervisor del job es el único que entrega respuestas. `relay reply`/Telegram solo escriben `answer.json`; el supervisor la entrega en su próxima vuelta (≤ 3 s) y mueve la pregunta a `asks/`. Detección de respuesta en la ventana: nativa → el diálogo dejó de estar `blocked/question`; `relay-ask` → el `turn` de hc avanzó respecto del que tenía al terminar el turno de la pregunta. Una respuesta posterior con `--ask <id>` de una pregunta ya resuelta se rechaza; si la pregunta venció (`timeout`) y el ticket quedó estacionado, esa misma respuesta se usa en frío.
+
 ### 10.5 `relay reply <TICKET> "<respuesta>"` — Local, remoto o Telegram
 - **En caliente** (hay `ask.json` sin `answer.json`):
   - Pregunta nativa: el adaptador implementa `agent_answer_native` (Claude: si la respuesta coincide con una opción → `hc keys <t>` hasta esa opción + `enter`. Si no → navegar a "Type something else" (última opción) y `hc send --force <t> "<texto>"`, verificado).
   - `relay-ask`: `hc send <t> "Respuesta del humano: <texto>"` (común a todos).
   - Desde la Mac apunta a `iris/<t>` directamente.
-- **En frío** (`parked`): escribe `tickets/<T>/answer.md`, commit + push de docs y encola `resume` con `RESUME_SESSION=<session_id>`: `--resume` retoma con todo el contexto original (verificado en Claude). Si la sesión no existe → sesión nueva con spec + handover + question + answer.
+- **En frío** (`parked`): escribe `tickets/<T>/answer.md`, commit + push de docs y encola `resume` con `RESUME_SESSION=<session_id>`: `--resume` retoma con todo el contexto original (verificado en Claude). Si la sesión no existe → sesión nueva con spec + handover + question + answer (el adaptador lo decide con `agent_session_exists`).
+- Lo resuelve `relay-worker reply` en el nodo remoto; `relay reply` en la Mac lo llama vía `hc exec` y el bot directo. El texto viaja siempre como argumento (nunca por un shell).
 
 ### 10.6 `relay finish ok|parked|failed ["resumen"]` — lo llama el agente
 Desde el directorio del ticket o cualquiera de sus repos (en local: repos del workspace parados en la rama del ticket).
@@ -526,6 +532,8 @@ Los agentes usan la cuenta `gh` de iris (la misma del dueño). Sin approve/reque
 
 Mensajes salientes: pregunta (con opciones), listo para probar, mergeado, need-input, job fallido, `blocked` no reconocido, turno terminado sin `relay finish`.
 
+**Implementación (F3):** la salida no lee `hc events`: el worker ya detecta todo, así que escribe cada notificación en `notify/` y el loop de salida del bot las envía y borra (reintenta si no hay red; descarta si Telegram rechaza). Una pregunta sale con un botón por opción (`callback_data = a|<ask_id>|<i>`); `bot/msgmap.json` asocia el mensaje con la pregunta para aceptar *replies* y para editarlo cuando se resuelve ("→ respondida (telegram): …", "→ respondida en la ventana", "→ sin respuesta: estacionado"). El token viaja a curl en un archivo de config (`-K`), nunca en argv. Comandos v1: `/status`, `/reply`, `/logs`, `/help`; `/dispatch`, `/review` y `/sync` quedan para F5/F7. Setup: `relay-bot chat-id` (muestra quién le escribió al bot), `relay-bot test`, `./install.sh --node remote --bot` (unidad `systemd --user`, `Restart=always`).
+
 ## 15. Skills
 
 Una sola fuente en `relay/skills/` (formato `SKILL.md`, común a ambos agentes); `install.sh` crea symlinks en el `AGENT_SKILLS_DIR` de cada adaptador instalado. Los prompts invocan skills por texto ("usá la skill X"), nunca con slash commands propios de un agente. Las instrucciones de proyecto se escriben una vez en `AGENTS.md` y el adaptador declara si necesita un alias (Claude: `CLAUDE.md` → `@AGENTS.md`).
@@ -587,7 +595,7 @@ iris: 15 GB RAM, 4 cores. `MAX_WORKERS=2` por defecto; review y fix ocupan slot.
 | ~~F1~~ | `lib/{common,config,workspace,git,gh}`, `relay setup/init/branch/sync/status` (local), `install.sh`, 38 tests bats + shellcheck | ✔ 2026-12-18 · pasa en macOS (bash 5.3) y en iris (Linux) |
 | ~~F2~~ | ver fila siguiente | ✔ 2026-12-18 · 71 tests (fakes de hc/herdr-app/agente) + E2E real: ACME-200 en un proyecto real implementado por Claude en iris, visto en vivo en herdr-app, pregunta de negocio respondida desde la ventana, tests del proyecto 1163/1163, `relay finish ok` pusheó `feat/ACME-200` |
 | F2 | `lib/{queue,hc,agents}`, `relay-worker`, `dispatch`, `finish`, `view`, prompts, `relay-protocol`, auto-trust | Un ticket real se implementa en iris y se ve en vivo desde la Mac |
-| F3 | Preguntas (`AskUserQuestion` + `relay-ask`), `reply`, park/resume, `relay-bot` + systemd | Pregunta respondida en caliente desde Telegram y desde la Mac; timeout → parked → reply → resume con contexto |
+| F3 | Preguntas (`AskUserQuestion` + `relay-ask`), `reply`, park/resume, `relay-bot` + systemd | Pregunta respondida en caliente desde Telegram y desde la Mac; timeout → parked → reply → resume con contexto · código + 93 tests (fakes de hc, agente y API de Telegram); falta el E2E real |
 | F4 | `switch-remote/local`, `pack-context`, `relay-handover`, WIP | Ida y vuelta Mac↔iris sin perder cambios ni contexto |
 | F5 | `relay pr`, loop self, `adversarial-review`, `pr-resolve-comments`, `followup-tickets`, `merge()`, need-input | PR de prueba recorre LGTM, MINOR→tickets, MAJOR→need-input |
 | F6 | Modo other + `relay-poll.timer` | Review humano real dispara fix y merge |

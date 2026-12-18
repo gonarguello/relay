@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# curl falso para la API de Telegram. Lee la URL del archivo de config (-K), registra
+# "<método> <cuerpo>" en $FAKE_TG_DIR/calls.log y responde:
+#   getUpdates → contenido de $FAKE_TG_DIR/updates.json (y lo vacía)
+#   sendMessage → message_id incremental     otros → true
+set -euo pipefail
+D=${FAKE_TG_DIR:?}
+url='' body=''
+while (($#)); do
+  case $1 in
+    -K) url=$(sed -n 's/^url = "\(.*\)"$/\1/p' "$2"); shift 2 ;;
+    --data-binary) body=$2; shift 2 ;;
+    -H | --max-time) shift 2 ;;
+    *) shift ;;
+  esac
+done
+method=${url##*/}
+token=${url%/*}
+token=${token##*/bot}
+printf '%s %s\n' "$method" "$body" >>"$D/calls.log"
+printf '%s\n' "$token" >"$D/token.seen"
+case $method in
+  getUpdates)
+    if [[ -s $D/updates.json ]]; then
+      jq -c '{ok: true, result: .}' "$D/updates.json"
+      : >"$D/updates.json"
+    else
+      echo '{"ok":true,"result":[]}'
+    fi
+    ;;
+  sendMessage)
+    n=$(( $(cat "$D/counter" 2>/dev/null || echo 100) + 1 )); echo "$n" >"$D/counter"
+    printf '{"ok":true,"result":{"message_id":%d}}\n' "$n"
+    ;;
+  *) echo '{"ok":true,"result":true}' ;;
+esac

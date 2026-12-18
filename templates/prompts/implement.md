@@ -8,6 +8,7 @@ Sos el agente de implementación de relay para el ticket {{TICKET}} (job {{JOB_I
   - código: {{REPOS}}
 - Documentación del ticket: {{TICKET_DOCS}}/ — leé spec.md{{EXTRA_DOCS}} antes de empezar.
 - Nivel de validación: {{VALIDATION_LEVEL}}.
+- Preguntas al humano: modo `{{QUESTION_MODE}}` (ver la skill; con `relay-ask` no uses la UI nativa de preguntas).
 
 Tarea: implementá lo que pide spec.md hasta cumplir sus criterios de aceptación.
 Vos decidís qué repos hay que tocar: trabajá solo en esos, con commits atómicos dentro de

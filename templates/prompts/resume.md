@@ -8,6 +8,7 @@ Retomás el ticket {{TICKET}} (job {{JOB_ID}}) después de una pausa.
   - código: {{REPOS}}
 - Documentación del ticket: {{TICKET_DOCS}}/ — leé spec.md{{EXTRA_DOCS}}.
 - Nivel de validación: {{VALIDATION_LEVEL}}.
+- Preguntas al humano: modo `{{QUESTION_MODE}}` (ver la skill; con `relay-ask` no uses la UI nativa de preguntas).
 
 El humano respondió la pregunta pendiente: está en answer.md (la pregunta, en question.md).
 Si handover.md existe, seguí desde sus "Immediate Next Steps". Revisá el estado de cada repo

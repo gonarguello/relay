@@ -43,10 +43,13 @@ ticket. Decidir qué repos cambian es parte de tu trabajo:
 No adivines. Una decisión de negocio (reglas, textos, montos, permisos, comportamiento
 visible) la toma el humano. El humano puede estar lejos: la pregunta le llega al celular.
 
-- Si tu herramienta tiene una forma nativa de preguntar al usuario con opciones, usala con
-  **una sola pregunta por diálogo**, concreta, con opciones cortas (el humano también puede
-  escribir otra cosa).
-- Si no la tiene, ejecutá:
+El prompt te indica el modo de preguntas de tu herramienta:
+
+- Modo `native`: usá tu herramienta nativa para preguntar al usuario, con **una sola
+  pregunta por diálogo**, concreta, con opciones cortas (el humano también puede escribir
+  otra cosa).
+- Modo `relay-ask` (o si no sabés cuál es): **no** uses ninguna UI nativa de preguntas;
+  ejecutá:
 
   ```sh
   relay-ask "<pregunta concreta con el contexto mínimo>" "<opción 1>" "<opción 2>"

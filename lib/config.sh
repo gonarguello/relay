@@ -25,6 +25,7 @@ config_defaults() {
     [VALIDATION_LEVEL]=standard
     [ASK_TIMEOUT]=900
     [AGENT_IDLE_TIMEOUT]=1800
+    [KEEP_TERMINAL_ON]=failed
     [DEFAULT_AGENT]=claude
     [DEFAULT_REVIEWER_AGENT]=codex
     [DEFAULT_FIXER_AGENT]=claude

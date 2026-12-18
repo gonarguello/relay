@@ -12,6 +12,11 @@ case ${FAKE_AGENT_MODE:-ok} in
     done
     relay finish ok "agente falso listo"
     ;;
+  stay) # declara su resultado y sigue vivo en el prompt, como un agente real
+    relay finish "${FAKE_AGENT_RESULT:-ok}" "agente falso"
+    echo '{"state":"done"}' >"$FAKE_HC_DIR/terms/${RELAY_TICKET,,}.status"
+    exec sleep 300
+    ;;
   exit) exit 0 ;;
   hang) exec sleep 300 ;;
 esac

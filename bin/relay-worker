@@ -224,6 +224,7 @@ job_supervise() {
   while :; do
     if [[ -n $(job_agent_status "$id") ]]; then
       job_log "$id" "el agente cerró con: $(job_agent_status "$id")"
+      job_close_terminal "$id" "$term" "$(job_agent_status "$id")"
       return 0
     fi
     tsv=$(hc_status_tsv "$term")
@@ -269,6 +270,27 @@ job_supervise() {
         ;;
     esac
   done
+}
+
+# Cierra la terminal del agente cuando ya declaró su resultado: la tarea está en git y la
+# sesión queda en disco (jobs/<id>/session_id) para retomarla. Los resultados listados en
+# KEEP_TERMINAL_ON (default: failed) dejan la terminal abierta para que el humano la revise.
+job_close_terminal() {
+  local id=$1 term=$2 result=$3 i state status _rest
+  if [[ " $(cfg KEEP_TERMINAL_ON) " == *" $result "* ]]; then
+    hc_label "$term" "relay.result=$result" 2>/dev/null || true
+    job_log "$id" "la terminal $term queda abierta ($result) para revisarla"
+    return 0
+  fi
+  # después de `relay finish` el agente suele escribir un mensaje final: esperar que termine
+  # el turno, con un tope, antes de cerrar
+  for ((i = 0; i < ${RELAY_CLOSE_GRACE_POLLS:-30}; i++)); do
+    IFS=$'\t' read -r state status _rest <<<"$(hc_status_tsv "$term")"
+    [[ $state == live && $status == working ]] || break
+    sleep 2
+  done
+  hc_kill_rm "$term"
+  job_log "$id" "terminal $term cerrada ($result)"
 }
 
 # Ejecuta un job y lo cierra en la cola. Los errores no tiran abajo el slot.

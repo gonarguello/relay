@@ -134,6 +134,7 @@ MAX_WORKERS=2                  # iris: 15 GB / 4 cores
 VALIDATION_LEVEL=standard      # minimal | standard | full
 ASK_TIMEOUT=900                # segundos esperando respuesta en caliente
 AGENT_IDLE_TIMEOUT=1800        # idle sin `relay finish` → alerta
+KEEP_TERMINAL_ON=failed        # resultados que dejan abierta la terminal (el resto se cierra)
 DEFAULT_AGENT=claude           # cualquier adaptador instalado (claude | codex)
 DEFAULT_REVIEWER_AGENT=codex
 DEFAULT_FIXER_AGENT=claude
@@ -301,7 +302,7 @@ El worker hace `hc wait <t> --timeout 300` en un loop (una espera por iteración
 
 | Condición | Acción |
 |---|---|
-| `jobs/<id>/status` ∈ `finished/parked/failed` (escrito por `relay finish`) | post-proceso; cerrar agente (`/exit`, luego `hc kill` + `hc rm`) |
+| `jobs/<id>/status` ∈ `finished/parked/failed` (escrito por `relay finish`) | post-proceso; esperar que termine el turno (tope 60 s) y cerrar la terminal (`hc kill` + `hc rm`); la sesión queda para `--resume`. Si el resultado está en `KEEP_TERMINAL_ON` (default `failed`) queda abierta con label `relay.result` |
 | estado `blocked` + `kind=question` | **pregunta** (§10.4) |
 | estado `done` + `ask.json` pendiente | **pregunta** de Codex / texto libre (§10.4) |
 | estado `done` sin `relay finish` ni ask, durante `AGENT_IDLE_TIMEOUT` | notificar "terminó turno sin `relay finish`"; no mata |

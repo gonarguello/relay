@@ -107,6 +107,27 @@ enqueue_ticket() {
   grep -q 'diálogo conocido (blocked/permission: trust this folder)' "$RELAY_STATE_DIR/jobs/$id/log"
 }
 
+@test "cierra la terminal del agente cuando termina ok" {
+  export FAKE_AGENT_MODE=stay
+  id=$(enqueue_ticket)
+  run "$W" run-slot 1
+  [ "$status" -eq 0 ]
+  [ "$(cat "$RELAY_STATE_DIR/jobs/$id/result")" = finished ]
+  [ ! -f "$FAKE_HC_DIR/terms/acme-1.addr" ]
+  grep -Eq '^kill t[0-9]+$' "$FAKE_HC_DIR/calls.log"
+  grep -q 'terminal .* cerrada (finished)' "$RELAY_STATE_DIR/jobs/$id/log"
+}
+
+@test "deja abierta la terminal si el agente cierra con failed" {
+  export FAKE_AGENT_MODE=stay FAKE_AGENT_RESULT=failed
+  id=$(enqueue_ticket)
+  run "$W" run-slot 1
+  [ "$(cat "$RELAY_STATE_DIR/jobs/$id/result")" = failed ]
+  [ -f "$FAKE_HC_DIR/terms/acme-1.addr" ]
+  [ "$(jq -r '."relay.result"' "$FAKE_HC_DIR/terms/acme-1.labels")" = failed ]
+  grep -q 'queda abierta (failed)' "$RELAY_STATE_DIR/jobs/$id/log"
+}
+
 @test "si la terminal termina sin relay finish, el job falla" {
   export FAKE_AGENT_MODE=exit
   id=$(enqueue_ticket)

@@ -249,6 +249,10 @@ job_supervise() {
   while :; do
     if [[ -n $(job_agent_status "$id") ]]; then
       job_log "$id" "el agente cerró con: $(job_agent_status "$id")"
+      if [[ -f $jd/ask.json ]]; then
+        ask_resolve "$id" closed "" ""
+        notify_push resolved "$id" "${JOB[TICKET]}" "cerrada: el agente terminó sin esperar la respuesta"
+      fi
       job_close_terminal "$id" "$term" "$(job_agent_status "$id")"
       return 0
     fi
@@ -342,7 +346,9 @@ ask_tick() {
       # shellcheck disable=SC2016 # $t es una variable de jq
       if [[ -z $turn_at ]]; then ask_update "$id" '.turn_at = $t' --argjson t "${turn:-0}"; fi
       if [[ -f $jd/answer.json ]]; then ask_deliver "$id" "$term"; return 0; fi
-    elif [[ -n $turn_at && $turn != "$turn_at" ]]; then
+    elif [[ -n $turn_at ]]; then
+      # ya lo vimos esperando y volvió a trabajar sin que relay le entregara nada: le
+      # respondieron en la ventana (no se compara el turn: Codex no lo incrementa en hc)
       ask_resolve "$id" window "" window
       job_log "$id" "pregunta $aid respondida en la ventana"
       notify_push resolved "$id" "${JOB[TICKET]}" "respondida en la ventana" "$aid"
@@ -620,7 +626,7 @@ cmd_reply() {
   if [[ -n $ask ]]; then
     state=$(ask_find "$ask" | jq -r '.state // "pending"' 2>/dev/null || true)
     case $state in
-      answered | window) die "esa pregunta ya fue respondida ($state); el agente siguió" ;;
+      answered | window | closed) die "esa pregunta ya fue respondida o cerrada ($state); el agente siguió" ;;
     esac
   fi
   if [[ -n $id ]]; then

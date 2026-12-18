@@ -8,7 +8,8 @@
 #   answer.json   respuesta esperando entrega {ask_id, text, via, at}
 #   asks/<ask_id>.json  historial: la pregunta resuelta con {state, answer, answered_via, resolved_at}
 #                 state: answered (entregada en caliente) | window (la respondió el humano
-#                 en la terminal) | timeout (nadie respondió: el agente se estacionó)
+#                 en la terminal) | timeout (nadie respondió: el agente se estacionó) |
+#                 closed (el job terminó con la pregunta abierta)
 #
 # Notificaciones: notify/<epoch>-<rand>.json, solo si hay bot de Telegram configurado;
 # las envía y borra relay-bot.

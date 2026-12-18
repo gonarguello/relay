@@ -35,6 +35,7 @@ wait_for() {
   return 1
 }
 
+idle_seen() { [[ -n $(jq -r '.turn_at // empty' "$1" 2>/dev/null) ]]; }
 ask_notified() { [[ -f $1 ]] && [[ $(jq -r .notified "$1") == true ]]; }
 
 with_telegram() {
@@ -139,9 +140,35 @@ with_telegram() {
   [ "$(jq -r .state "$RELAY_STATE_DIR/jobs/$id/asks/$id-1.json")" = window ]
   run "$W" reply --ask "$id-1" ACME-1 ARS
   [ "$status" -ne 0 ]
-  [[ $output == *"ya fue respondida (window)"* ]]
+  [[ $output == *"ya fue respondida o cerrada (window)"* ]]
   "$W" cancel "$id"
   wait "$slot"
+}
+
+@test "relay-ask respondida en la ventana: el agente vuelve a trabajar sin cambiar el turn" {
+  export FAKE_AGENT_MODE=ask
+  id=$(enqueue_ticket)
+  "$W" run-slot 1 &
+  slot=$!
+  wait_for 20 idle_seen "$RELAY_STATE_DIR/jobs/$id/ask.json"
+  echo '{"state":"working"}' >"$FAKE_HC_DIR/terms/acme-1.status"   # turn sigue en 1 (como Codex)
+  wait_for 20 test -f "$RELAY_STATE_DIR/jobs/$id/asks/$id-1.json"
+  [ "$(jq -r .state "$RELAY_STATE_DIR/jobs/$id/asks/$id-1.json")" = window ]
+  "$W" cancel "$id"
+  wait "$slot"
+}
+
+@test "si el job termina con una pregunta abierta, se cierra" {
+  export FAKE_AGENT_MODE=ask
+  id=$(enqueue_ticket)
+  "$W" run-slot 1 &
+  slot=$!
+  wait_for 20 ask_notified "$RELAY_STATE_DIR/jobs/$id/ask.json"
+  echo finished >"$RELAY_STATE_DIR/jobs/$id/status"
+  wait "$slot"
+  [ ! -f "$RELAY_STATE_DIR/jobs/$id/ask.json" ]
+  [ "$(jq -r .state "$RELAY_STATE_DIR/jobs/$id/asks/$id-1.json")" = closed ]
+  [ -z "$("$W" asks)" ]
 }
 
 @test "timeout: el agente se estaciona; reply en frío guarda answer.md y retoma la sesión" {

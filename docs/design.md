@@ -575,7 +575,8 @@ iris: 15 GB RAM, 4 cores. `MAX_WORKERS=2` por defecto; review y fix ocupan slot.
 | V10 | `codex resume <id> "<prompt>"` interactivo con contexto | F3 | sesión nueva con docs |
 | V11 | `hc label` posterior hace visible una terminal oculta | F2 | relanzar con label al abrir el space |
 | V12 | Elegir opción de `AskUserQuestion` con varias preguntas en un mismo diálogo | F3 | pedir a Claude una pregunta por diálogo (skill) |
-| V13 | Codex interactivo con cwd fuera de un repo git (`.worktrees/<T>/`) | F2 | cwd = worktree de docs |
+| V13 | Codex interactivo con cwd fuera de un repo git (`.worktrees/<T>/`) | F2 | ✔ Funciona (E2E ACME-200 con Codex). |
+| V14 | Codex mostró una pregunta nativa con opciones (`?` …) pero hc **no** la reportó como `blocked` y Codex siguió, resolviendo con la decisión ya registrada en git. No se sabe si esperó respuesta. | F3 | `relay-ask` sigue obligatorio para Codex; verificar en F3 cómo se comporta esa UI bajo hc. |
 
 ## 19. Fases de implementación
 
@@ -592,6 +593,9 @@ iris: 15 GB RAM, 4 cores. `MAX_WORKERS=2` por defecto; review y fix ocupan slot.
 | F7 | Hardening: rotación de logs, `relay doctor`, docs de uso | — |
 
 ## 19.1 Aprendizajes de F2 (E2E real)
+
+- **Multi-repo (v0.5), E2E con Codex sobre ACME-200**: `dispatch` sin repo; el worker **movió** los worktrees del layout anterior a `.worktrees/ACME-200/`, armó un worktree por cada repo (cms, frontend, infra) y Codex trabajó desde ese directorio (no es repo git: V13 ✔). Sesión descubierta por `rollout-*.jsonl`. `finish` publicó solo frontend y docs; cms e infra quedaron sin rama en origin. Codex actualizó `spec.md` con la decisión y los repos afectados.
+- **Un repo cuenta como tocado** si tiene commits sobre la base aunque sean de un job anterior: el re-push es un no-op. Es correcto ("repos con trabajo del ticket"), y es lo que `relay pr` va a usar.
 
 - **Pregunta en la ventana**: Claude usó `AskUserQuestion`; el worker la registró (`blocked/question` con el texto y opciones) y el humano la respondió en la tab de herdr-app. El agente siguió en caliente. Confirma D1 sin Telegram.
 - **Dependencias del worktree**: un worktree nuevo no tiene `node_modules`; el agente lo resolvió solo y corrió la suite (1163 tests). Pendiente evaluar `WORKTREE_SETUP_CMD` en project.conf (p. ej. `npm ci`) para no depender del criterio del agente ni repetir instalaciones.

@@ -33,6 +33,7 @@ source "$RELAY_HOME/lib/agents.sh"
 source "$RELAY_HOME/lib/queue.sh"
 
 export RELAY_CMD=worker
+export NO_COLOR=1   # los logs del worker van a archivos
 FLOCK_BIN=${RELAY_FLOCK_BIN:-flock}
 SELF="$RELAY_HOME/bin/relay-worker"
 
@@ -123,13 +124,17 @@ job_execute() {
   docs_name=$(basename "${JOB[DOCS_URL]:-}" .git)
 
   # 1. clones y config del proyecto
-  if [[ -n $docs_name ]]; then ensure_clone "$root/$docs_name" "${JOB[DOCS_URL]}"; fi
+  if [[ -n $docs_name ]]; then
+    ensure_clone "$root/$docs_name" "${JOB[DOCS_URL]}"
+    # fetch antes de leer la config: puede haber cambiado en origin (o el clone ser viejo)
+    git_fetch_or_die "$root/$docs_name"
+  fi
   ensure_clone "$root/$repo" "${JOB[REPO_URL]:-}"
   ws_load "$root"
-  git_fetch_or_die "$WS_DOCS"
   if [[ $(git_current_branch "$WS_DOCS") == "$(cfg BASE_BRANCH)" ]] && git_is_clean "$WS_DOCS"; then
     g "$WS_DOCS" merge -q --ff-only "origin/$(cfg BASE_BRANCH)" || true
   fi
+  job_log "$id" "config del proyecto: $WS_CONF_SOURCE"
   [[ -n ${WS_REPO_ALIAS[$repo]+x} ]] || die "$repo no está en REPOS del proyecto"
 
   # 2. worktrees

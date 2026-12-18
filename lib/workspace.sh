@@ -6,13 +6,31 @@ if [[ -n ${_RELAY_WORKSPACE_LOADED:-} ]]; then return 0; fi
 _RELAY_WORKSPACE_LOADED=1
 
 # shellcheck disable=SC2034 # globales del workspace, usados por los comandos
-WS_ROOT='' WS_NAME='' WS_DOCS='' WS_DOCS_NAME=''
+WS_ROOT='' WS_NAME='' WS_DOCS='' WS_DOCS_NAME='' WS_CONF_SOURCE=''
 declare -ga WS_REPOS=()          # repos de código, en orden de REPOS
 declare -gA WS_ALIAS=()          # alias → repo
 declare -gA WS_REPO_ALIAS=()     # repo → alias
 
-# ws_find_root [dir] — sube desde dir buscando un *-docs con .relay/project.conf.
-# Setea WS_ROOT y WS_DOCS. RELAY_WORKSPACE_ROOT fuerza la raíz.
+# _docs_conf_ref <docs-dir> → ref de origin (HEAD, main o master) que contiene
+# .relay/project.conf. Permite usar un clone cuyo checkout está en otra rama
+# (p. ej. compartido con otro agente) sin tocarlo.
+_docs_conf_ref() {
+  local dir=$1 ref
+  git -C "$dir" rev-parse --git-dir >/dev/null 2>&1 || return 1
+  for ref in origin/HEAD origin/main origin/master; do
+    if git -C "$dir" cat-file -e "$ref:.relay/project.conf" 2>/dev/null; then
+      printf '%s' "$ref"
+      return 0
+    fi
+  done
+  return 1
+}
+
+_is_relay_docs() { [[ -f $1/.relay/project.conf ]] || _docs_conf_ref "$1" >/dev/null; }
+
+# ws_find_root [dir] — sube desde dir buscando un *-docs con .relay/project.conf
+# (en el árbol de trabajo o, si no, en origin). Setea WS_ROOT y WS_DOCS.
+# RELAY_WORKSPACE_ROOT fuerza la raíz.
 ws_find_root() {
   local d c found
   if [[ -n ${RELAY_WORKSPACE_ROOT:-} ]]; then
@@ -23,7 +41,7 @@ ws_find_root() {
   while :; do
     found=()
     for c in "$d"/*-docs; do
-      if [[ -f $c/.relay/project.conf ]]; then found+=("$c"); fi
+      if _is_relay_docs "$c"; then found+=("$c"); fi
     done
     if ((${#found[@]} == 1)); then
       WS_ROOT=$d
@@ -39,6 +57,7 @@ ws_find_root() {
 }
 
 # ws_load [dir] — carga config de máquina + proyecto + equipo y la lista de repos.
+# shellcheck disable=SC2034 # WS_CONF_SOURCE lo leen worker y comandos
 ws_load() {
   if [[ -n ${_WS_READY:-} ]]; then return 0; fi
   config_load_machine
@@ -47,8 +66,25 @@ ws_load() {
   # shellcheck disable=SC2034
   WS_NAME=$(basename "$WS_ROOT")
   WS_DOCS_NAME=$(basename "$WS_DOCS")
-  config_load_project "$WS_DOCS/.relay/project.conf"
-  team_load "$WS_DOCS/.relay/team.conf"
+  # En el nodo remoto los clones son compartidos y nadie edita la config ahí: se lee
+  # siempre de origin. En local manda el árbol de trabajo (puede estar editándose),
+  # salvo que el checkout esté en una rama sin config.
+  local conf_dir="$WS_DOCS/.relay" ref=''
+  if [[ $(cfg NODE) == remote || ! -f $conf_dir/project.conf ]]; then
+    ref=$(_docs_conf_ref "$WS_DOCS") || true
+  fi
+  if [[ -n $ref ]]; then
+    conf_dir=$(mktemp -d "${TMPDIR:-/tmp}/relay-conf.XXXXXX")
+    _WS_TMP=$conf_dir
+    trap 'rm -rf "${_WS_TMP:-}"' EXIT
+    git -C "$WS_DOCS" show "$ref:.relay/project.conf" >"$conf_dir/project.conf"
+    git -C "$WS_DOCS" show "$ref:.relay/team.conf" >"$conf_dir/team.conf" 2>/dev/null || true
+    WS_CONF_SOURCE="$WS_DOCS_NAME@$ref"
+  else
+    WS_CONF_SOURCE="$conf_dir"
+  fi
+  config_load_project "$conf_dir/project.conf"
+  team_load "$conf_dir/team.conf"
   _ws_parse_repos
   _WS_READY=1
 }

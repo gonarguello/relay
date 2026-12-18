@@ -113,3 +113,20 @@ enqueue_ticket() {
   "$W" cancel "$id"
   wait "$slot"
 }
+
+@test "lee la config nueva de origin aunque el clone remoto sea viejo" {
+  # primer job: crea los clones "remotos"
+  id=$(enqueue_ticket); "$W" run-slot 1
+  # la config cambia en origin (nuevo repo en REPOS) y el clone remoto no hizo fetch
+  sed -i.bak 's|^REPOS=.*|REPOS="acme-api:api acme-web:web acme-otro:otro"|' "$WS/acme-docs/.relay/project.conf"
+  git -C "$WS/acme-docs" checkout -q main
+  git -C "$WS/acme-docs" commit -q -am "otro repo"
+  git -C "$WS/acme-docs" push -q origin main 2>/dev/null
+  git -C "$RWS/acme-docs" checkout -q -b rama-de-otro-agente
+  run_id=$("$W" enqueue implement TICKET=ACME-1 WORKSPACE=acme REPO=acme-otro BRANCH=feat/ACME-1 \
+    DOCS_URL="$REMOTES/acme-docs.git" REPO_URL="$REMOTES/acme-api.git")
+  "$W" run-slot 1
+  # pasó la validación de REPOS (antes fallaba con "no está en REPOS")
+  ! grep -q 'no está en REPOS' "$RELAY_STATE_DIR/jobs/$run_id/log"
+  grep -q 'config del proyecto: acme-docs@origin' "$RELAY_STATE_DIR/jobs/$run_id/log"
+}

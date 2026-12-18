@@ -62,9 +62,13 @@ cmd_setup() {
     repos+=("$name:$alias")
   done
 
+  # Rama base = la rama por defecto de origin (no la del checkout actual).
   local base
-  base=$(git_current_branch "$docs")
-  [[ -n $base ]] || base=main
+  base=$(git -C "$docs" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null || true)
+  base=${base#origin/}
+  if [[ -z $base ]]; then
+    if git_remote_branch_exists "$docs" main || ! git_remote_branch_exists "$docs" master; then base=main; else base=master; fi
+  fi
 
   mkdir -p "$conf_dir"
   render_template "$RELAY_HOME/templates/project.conf" \

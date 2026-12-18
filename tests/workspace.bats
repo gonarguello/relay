@@ -57,6 +57,7 @@ ws_eval() { # corre código con las libs cargadas, desde el cwd actual
 
 @test "setup detecta docs y repos hermanos y no pisa sin --force" {
   rm -rf "$WS/acme-docs/.relay"
+  git -C "$WS/acme-docs" checkout -q -b task/OTRA-1   # la base no es la rama actual
   mkdir -p "$WS/notarepo" "$WS/.worktrees"
   cd "$WS"
   run "$RELAY" setup
@@ -83,4 +84,19 @@ ws_eval() { # corre código con las libs cargadas, desde el cwd actual
   [[ $output == *"comando desconocido"* ]]
   run "$RELAY" '../etc'
   [ "$status" -ne 0 ]
+}
+
+@test "lee la config de origin si el checkout de docs está en una rama sin .relay" {
+  git -C "$WS/acme-docs" checkout -q --orphan otra
+  git -C "$WS/acme-docs" rm -rqf .
+  echo x >"$WS/acme-docs/x.txt"
+  git -C "$WS/acme-docs" add x.txt
+  git -C "$WS/acme-docs" commit -q -m otra
+  [ ! -f "$WS/acme-docs/.relay/project.conf" ]
+  cd "$WS/acme-api"
+  run ws_eval 'ws_load; echo "$WS_CONF_SOURCE|${WS_REPOS[*]}|$(team_handle juan)"'
+  [ "$status" -eq 0 ]
+  # origin/HEAD no existe al clonar un bare vacío: cae a origin/main
+  [[ $output =~ ^acme-docs@origin/(HEAD|main)\|acme-api\ acme-web\|juanperez-gh$ ]]
+  [ "$(current_branch "$WS/acme-docs")" = otra ]
 }

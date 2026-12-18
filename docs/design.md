@@ -581,11 +581,11 @@ iris: 15 GB RAM, 4 cores. `MAX_WORKERS=2` por defecto; review y fix ocupan slot.
 | # | Verificar | Fase | Si falla |
 |---|---|---|---|
 | V9 | Pre-confiar `<WORKSPACES_ROOT>` cubre los worktrees (Claude y Codex) | F2 | ⚠ En el E2E igual apareció un diálogo que auto-trust resolvió (`down enter`), sin registrar cuál. Desde v0.4 el log guarda el estado/mensaje del diálogo. Si es el de confianza: el adaptador pre-confía cada worktree antes de lanzar (`agent_trust_path`). |
-| V10 | `codex resume <id> "<prompt>"` interactivo con contexto | F3 | sesión nueva con docs |
+| V10 | `codex resume <id> "<prompt>"` interactivo con contexto | F3 | ✔ Mismo `rollout` con el prompt original y el de resume (SBX-2). |
 | V11 | `hc label` posterior hace visible una terminal oculta | F2 | relanzar con label al abrir el space |
-| V12 | Elegir opción de `AskUserQuestion` con varias preguntas en un mismo diálogo | F3 | pedir a Claude una pregunta por diálogo (skill) |
+| V12 | Elegir opción de `AskUserQuestion` con varias preguntas en un mismo diálogo | F3 | No probado: la skill pide una pregunta por diálogo. |
 | V13 | Codex interactivo con cwd fuera de un repo git (`.worktrees/<T>/`) | F2 | ✔ Funciona (E2E ACME-200 con Codex). |
-| V14 | Codex mostró una pregunta nativa con opciones (`?` …) pero hc **no** la reportó como `blocked` y Codex siguió, resolviendo con la decisión ya registrada en git. No se sabe si esperó respuesta. | F3 | `relay-ask` sigue obligatorio para Codex; verificar en F3 cómo se comporta esa UI bajo hc. |
+| V14 | ✔ Mitigado: el prompt declara el modo (`relay-ask`, sin UI nativa) y Codex usó `relay-ask` en 4/4 corridas. Antes: Codex mostró una pregunta nativa con opciones (`?` …) pero hc **no** la reportó como `blocked` y Codex siguió, resolviendo con la decisión ya registrada en git. No se sabe si esperó respuesta. | F3 | `relay-ask` sigue obligatorio para Codex; verificar en F3 cómo se comporta esa UI bajo hc. |
 
 ## 19. Fases de implementación
 
@@ -595,7 +595,7 @@ iris: 15 GB RAM, 4 cores. `MAX_WORKERS=2` por defecto; review y fix ocupan slot.
 | ~~F1~~ | `lib/{common,config,workspace,git,gh}`, `relay setup/init/branch/sync/status` (local), `install.sh`, 38 tests bats + shellcheck | ✔ 2026-12-18 · pasa en macOS (bash 5.3) y en iris (Linux) |
 | ~~F2~~ | ver fila siguiente | ✔ 2026-12-18 · 71 tests (fakes de hc/herdr-app/agente) + E2E real: ACME-200 en un proyecto real implementado por Claude en iris, visto en vivo en herdr-app, pregunta de negocio respondida desde la ventana, tests del proyecto 1163/1163, `relay finish ok` pusheó `feat/ACME-200` |
 | F2 | `lib/{queue,hc,agents}`, `relay-worker`, `dispatch`, `finish`, `view`, prompts, `relay-protocol`, auto-trust | Un ticket real se implementa en iris y se ve en vivo desde la Mac |
-| F3 | Preguntas (`AskUserQuestion` + `relay-ask`), `reply`, park/resume, `relay-bot` + systemd | Pregunta respondida en caliente desde Telegram y desde la Mac; timeout → parked → reply → resume con contexto · código + 93 tests (fakes de hc, agente y API de Telegram); falta el E2E real |
+| F3 | Preguntas (`AskUserQuestion` + `relay-ask`), `reply`, park/resume, `relay-bot` + systemd | Pregunta respondida en caliente desde Telegram y desde la Mac; timeout → parked → reply → resume con contexto · ✔ 2026-12-18 salvo Telegram real · 95 tests (fakes de hc, agente y API de Telegram) + E2E en sandbox (§19.2) |
 | F4 | `switch-remote/local`, `pack-context`, `relay-handover`, WIP | Ida y vuelta Mac↔iris sin perder cambios ni contexto |
 | F5 | `relay pr`, loop self, `adversarial-review`, `pr-resolve-comments`, `followup-tickets`, `merge()`, need-input | PR de prueba recorre LGTM, MINOR→tickets, MAJOR→need-input |
 | F6 | Modo other + `relay-poll.timer` | Review humano real dispara fix y merge |
@@ -611,6 +611,22 @@ iris: 15 GB RAM, 4 cores. `MAX_WORKERS=2` por defecto; review y fix ocupan slot.
 - **Validación vacía**: con `VALIDATE_*` vacío, `relay finish` avisa y no valida. Para el review loop (F5) conviene que cada proyecto lo defina.
 - **Ruido de push**: GitHub imprime "Create a pull request…" en cada push nuevo; desde v0.5 `git_push_branch` lo filtra conservando el código de salida (antes un pipe lo perdía).
 - **Carrera finish/exit**: si el agente corría `relay finish` y salía entre dos lecturas del supervisor, el job se marcaba fallido. Corregido: ante una terminal terminada se relee el estado (test de regresión con 5 cierres rápidos). Era la inestabilidad vista una vez en F2.
+
+## 19.2 Aprendizajes de F3 (E2E en sandbox)
+
+Sandbox en iris (`sbx`: docs + app con remotes bare locales, sin GitHub), tickets SBX-1…7:
+
+| Caso | Agente | Resultado |
+|---|---|---|
+| Pregunta nativa → `relay reply` desde la Mac (opción) | Claude | ✔ `keys down enter`, implementó USD, terminal cerrada |
+| `relay-ask` → timeout → park → reply en frío → `codex resume` | Codex | ✔ question.md con contexto y opciones; resume con la misma sesión (V10) |
+| Pregunta nativa → timeout → park → reply en frío → `claude --resume` | Claude | ✔ |
+| Respondida en la ventana | Claude / Codex | ✔ `window` (Codex tras el arreglo de abajo) |
+
+- **Corte de conexión de ~15 min** durante la prueba: iris siguió sola (las preguntas vencieron y los tickets se estacionaron); al volver, `relay reply` los retomó. Confirma que los jobs no dependen de la Mac.
+- **hc no incrementa `turn` en Codex** cuando recibe input: la respuesta en la ventana de `relay-ask` se detecta por "estaba esperando y volvió a trabajar sin entrega de relay".
+- **`read` con IFS=TAB junta campos vacíos** (TAB es espacio para bash): el estado de hc usa `\x1f`.
+- Sin diálogos de arranque en worktrees nuevos: el pre-trust de `install --agents` alcanza (V9).
 
 ## 20. Fuera de alcance (v1)
 

@@ -253,7 +253,7 @@ job_supervise() {
       return 0
     fi
     tsv=$(hc_status_tsv "$term")
-    IFS=$'\t' read -r state status kind msg _turn <<<"$tsv"
+    IFS=$HC_SEP read -r state status kind msg _turn <<<"$tsv"
     if [[ $state != live ]]; then
       # carrera: el agente pudo correr `relay finish` y salir entre las dos lecturas
       if [[ -n $(job_agent_status "$id") ]]; then continue; fi
@@ -413,7 +413,7 @@ job_close_terminal() {
   # después de `relay finish` el agente suele escribir un mensaje final: esperar que termine
   # el turno, con un tope, antes de cerrar
   for ((i = 0; i < ${RELAY_CLOSE_GRACE_POLLS:-30}; i++)); do
-    IFS=$'\t' read -r state status _rest <<<"$(hc_status_tsv "$term")"
+    IFS=$HC_SEP read -r state status _rest <<<"$(hc_status_tsv "$term")"
     [[ $state == live && $status == working ]] || break
     sleep 2
   done

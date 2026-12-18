@@ -27,7 +27,7 @@ agent_resume_argv() {
 # Solo responde a diálogos conocidos (observados en F0); cualquier otro lo decide un humano.
 agent_startup_dialog() {
   local tsv=$1 screen=$2 status kind msg
-  IFS=$'\t' read -r _ status kind msg _ <<<"$tsv"
+  IFS=${HC_SEP:-$'\x1f'} read -r _ status kind msg _ <<<"$tsv"
   if [[ $status == blocked && $kind == permission && $msg == *"trust this folder"* ]]; then
     echo "down enter"
   elif [[ $screen == *"Bypass Permissions mode"* && $screen == *"Yes, I accept"* ]]; then

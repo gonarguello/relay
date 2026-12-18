@@ -26,13 +26,17 @@ hc_run_bg() {
 hc_get() { _hc get --json "$1" 2>/dev/null; }
 hc_exists() { hc_get "$1" >/dev/null; }
 
-# hc_status_tsv <t> → "estado<TAB>status<TAB>kind<TAB>msg<TAB>turn"
-#   estado: live|finished   status: working|idle|done|blocked|error|none
+# Separador de campos del estado: \x1f (no es espacio, así `read` no junta campos vacíos
+# consecutivos como pasa con TAB). Leer con: IFS=$HC_SEP read -r state status kind msg turn
+HC_SEP=$'\x1f'
+
+# hc_status_tsv <t> → "estado␟status␟kind␟msg␟turn"
+#   estado: live|finished|gone   status: working|idle|done|blocked|error|none
 hc_status_tsv() {
   local json
-  json=$(hc_get "$1") || { printf 'gone\tnone\t\t\t0\n'; return 0; }
+  json=$(hc_get "$1") || { printf 'gone%snone%s%s%s0\n' "$HC_SEP" "$HC_SEP" "$HC_SEP" "$HC_SEP"; return 0; }
   jq -r '[(.state // "unknown"), (.status.state // "none"), (.status.kind // ""),
-          ((.status.msg // "") | gsub("[\t\n]"; " ")), ((.turn // 0) | tostring)] | @tsv' <<<"$json"
+          ((.status.msg // "") | gsub("[\t\n\u001f]"; " ")), ((.turn // 0) | tostring)] | join("\u001f")' <<<"$json"
 }
 
 hc_screen() { _hc read "$1" --lines 0 2>/dev/null || true; }

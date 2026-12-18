@@ -51,17 +51,17 @@ setup() {
 
 @test "claude: responde solo a los diálogos conocidos" {
   agent_load claude
-  [ "$(agent_startup_dialog $'live\tblocked\tpermission\ttrust this folder\t0' '')" = "down enter" ]
-  [ "$(agent_startup_dialog $'live\tnone\t\t\t0' 'WARNING Bypass Permissions mode ... Yes, I accept')" = "down enter" ]
-  [ "$(agent_startup_dialog $'live\tblocked\t\tdialog open\t1' 'Try the new fullscreen renderer? 2. Not now')" = "down enter" ]
-  [ -z "$(agent_startup_dialog $'live\tblocked\tquestion\tanswer: ¿rojo?\t1' 'Ask')" ]
-  [ -z "$(agent_startup_dialog $'live\tblocked\tpermission\trun rm -rf\t1' '')" ]
+  [ "$(agent_startup_dialog $'live\x1fblocked\x1fpermission\x1ftrust this folder\x1f0' '')" = "down enter" ]
+  [ "$(agent_startup_dialog $'live\x1fnone\x1f\x1f\x1f0' 'WARNING Bypass Permissions mode ... Yes, I accept')" = "down enter" ]
+  [ "$(agent_startup_dialog $'live\x1fblocked\x1f\x1fdialog open\x1f1' 'Try the new fullscreen renderer? 2. Not now')" = "down enter" ]
+  [ -z "$(agent_startup_dialog $'live\x1fblocked\x1fquestion\x1fanswer: ¿rojo?\x1f1' 'Ask')" ]
+  [ -z "$(agent_startup_dialog $'live\x1fblocked\x1fpermission\x1frun rm -rf\x1f1' '')" ]
 }
 
 @test "codex: detecta el diálogo de confianza por pantalla" {
   agent_load codex
-  [ "$(agent_startup_dialog $'live\tnone\t\t\t0' 'Trust this folder? › 1. Trust and continue')" = enter ]
-  [ -z "$(agent_startup_dialog $'live\tdone\t\t\t1' 'Ask Codex to do anything')" ]
+  [ "$(agent_startup_dialog $'live\x1fnone\x1f\x1f\x1f0' 'Trust this folder? › 1. Trust and continue')" = enter ]
+  [ -z "$(agent_startup_dialog $'live\x1fdone\x1f\x1f\x1f1' 'Ask Codex to do anything')" ]
 }
 
 @test "codex: descubre la sesión por cwd y fecha" {

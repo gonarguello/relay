@@ -93,6 +93,8 @@ with_telegram() {
   h=$RELAY_STATE_DIR/jobs/$id/asks/$id-1.json
   [ "$(jq -r .state "$h")" = answered ]
   [ "$(jq -r .answered_via "$h")" = cli ]
+  # el turno se lee bien aunque kind y msg vengan vacíos (regresión: TAB juntaba campos)
+  [ "$(jq -r .turn_at "$h")" = 1 ]
   # notificaciones para Telegram: pregunta, resuelta, fin
   types=$(cat "$RELAY_STATE_DIR"/notify/*.json | jq -r .type | tr '\n' ' ')
   [[ $types == *question*resolved*info* ]]

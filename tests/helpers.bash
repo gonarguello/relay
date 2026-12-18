@@ -91,10 +91,12 @@ setup_fakes() {
   export RELAY_SUPERVISE_IDLE_SLEEP=0.2
 }
 
-# Ticket listo para despachar: rama en docs (con spec) y en acme-api, ambas pusheadas.
+# Ticket listo para despachar: rama de docs con spec, pusheada. Sin ramas de código.
 ready_ticket() {
   local t=$1
-  (cd "$WS" && "$RELAY" init "$t" api) 2>/dev/null
+  (cd "$WS" && "$RELAY" init "$t") 2>/dev/null
   git -C "$WS/acme-docs" push -q -u origin "feat/$t" 2>/dev/null
-  git -C "$WS/acme-api" push -q -u origin "feat/$t" 2>/dev/null
 }
+
+repo_urls() { printf 'acme-api=%s,acme-web=%s' "$REMOTES/acme-api.git" "$REMOTES/acme-web.git"; }
+remote_has_branch() { git --git-dir="$REMOTES/$1.git" rev-parse --verify -q "$2" >/dev/null; }

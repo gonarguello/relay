@@ -17,8 +17,10 @@ pending() { ls "$RELAY_STATE_DIR/queue/pending" | wc -l | tr -d ' '; }
   [[ $output == *"tipo de job inválido"* ]]
   run "$W" enqueue implement TICKET=ACME-1 WORKSPACE=acme FOO=1
   [[ $output == *"clave de job desconocida: FOO"* ]]
-  run "$W" enqueue implement TICKET=ACME-1 WORKSPACE=acme 'REPO=a;rm -rf /'
-  [[ $output == *"valor inválido para REPO"* ]]
+  run "$W" enqueue implement TICKET=ACME-1 WORKSPACE=acme 'AGENT=a;rm -rf /'
+  [[ $output == *"valor inválido para AGENT"* ]]
+  run "$W" enqueue implement TICKET=ACME-1 WORKSPACE=acme REPO=acme-api
+  [[ $output == *"clave de job desconocida: REPO"* ]]
   run "$W" enqueue implement TICKET=ACME-1 WORKSPACE=acme 'BRANCH=a b'
   [[ $output == *"valor inválido para BRANCH"* ]]
   run "$W" enqueue implement TICKET=bad WORKSPACE=acme
@@ -29,14 +31,16 @@ pending() { ls "$RELAY_STATE_DIR/queue/pending" | wc -l | tr -d ' '; }
 }
 
 @test "enqueue escribe el job y lo deja pendiente" {
-  run "$W" enqueue implement TICKET=ACME-1 WORKSPACE=acme REPO=acme-api BRANCH=feat/ACME-1 \
-    DOCS_URL=git@github.com:o/acme-docs.git AGENT=claude
+  run "$W" enqueue implement TICKET=ACME-1 WORKSPACE=acme BRANCH=feat/ACME-1 \
+    DOCS_URL=git@github.com:o/acme-docs.git AGENT=claude \
+    REPO_URLS=acme-api=git@github.com:o/acme-api.git,acme-web=https://github.com/o/acme-web
   [ "$status" -eq 0 ]
   [[ $output =~ ^j[0-9]{8}T[0-9]{6}Z-[0-9a-f]{4}$ ]]
   f=$(ls "$RELAY_STATE_DIR"/queue/pending/*.job)
   grep -q '^TICKET="ACME-1"$' "$f"
   grep -q '^DOCS_URL="git@github.com:o/acme-docs.git"$' "$f"
   grep -q '^TYPE="implement"$' "$f"
+  grep -q '^REPO_URLS="acme-api=git@github.com:o/acme-api.git,acme-web=https://github.com/o/acme-web"$' "$f"
 }
 
 @test "claim respeta el orden y no toma dos jobs del mismo ticket" {
@@ -53,9 +57,9 @@ pending() { ls "$RELAY_STATE_DIR/queue/pending" | wc -l | tr -d ' '; }
 }
 
 @test "list muestra jobs y cancel saca un pendiente" {
-  id=$("$W" enqueue implement TICKET=ACME-3 WORKSPACE=acme REPO=acme-api)
+  id=$("$W" enqueue implement TICKET=ACME-3 WORKSPACE=acme BRANCH=feat/ACME-3)
   run "$W" list
-  [[ $output == *"pending"*"$id"*"ACME-3"*"acme-api"* ]]
+  [[ $output == *"pending"*"$id"*"ACME-3"*"feat/ACME-3"* ]]
   run "$W" cancel "$id"
   [ "$status" -eq 0 ]
   [ "$(pending)" = 0 ]

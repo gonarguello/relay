@@ -5,7 +5,7 @@
 if [[ -n ${_RELAY_QUEUE_LOADED:-} ]]; then return 0; fi
 _RELAY_QUEUE_LOADED=1
 
-JOB_KEYS=(JOB_ID TYPE WORKSPACE TICKET REPO BRANCH AGENT DOCS_URL REPO_URL ROUND PR RESUME_SESSION ORIGIN CREATED_AT)
+JOB_KEYS=(JOB_ID TYPE WORKSPACE TICKET BRANCH AGENT DOCS_URL REPO_URLS ROUND PR RESUME_SESSION ORIGIN CREATED_AT)
 JOB_TYPES=(implement)   # F3/F4 suman resume, review, fix, followup
 # Valores admitidos: sin espacios, comillas ni metacaracteres de shell.
 JOB_VALUE_RE='^[A-Za-z0-9._:/@+=,~_-]*$'
@@ -133,7 +133,7 @@ job_log() { # <job_id> <mensaje>
   relay_log "job $1: $2"
 }
 
-# queue_list → TSV: ESTADO ID TIPO TICKET REPO AGENTE (sin encabezado)
+# queue_list → TSV: ESTADO ID TIPO TICKET RAMA AGENTE (sin encabezado)
 queue_list() {
   local state f
   for state in running pending; do
@@ -141,7 +141,7 @@ queue_list() {
       [[ -f $f ]] || continue
       job_read "$f" || continue
       printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$state" "${JOB[JOB_ID]}" "${JOB[TYPE]}" "${JOB[TICKET]}" \
-        "${JOB[REPO]:--}" "${JOB[AGENT]:--}"
+        "${JOB[BRANCH]:--}" "${JOB[AGENT]:--}"
     done
   done
 }

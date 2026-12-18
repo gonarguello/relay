@@ -9,9 +9,9 @@ Por cada repo del workspace (docs + REPOS):
   - git fetch --all --prune
   - actualiza la rama base por fast-forward (con checkout si estás parado en ella y
     el árbol está limpio; sin checkout si estás en otra rama)
-  - git worktree prune y borra worktrees de .worktrees/<repo>/ ya mergeados:
-    árbol limpio y (PR mergeado según gh, o rama remota borrada con la punta
-    contenida en la base)
+  - git worktree prune y borra worktrees de .worktrees/ ya mergeados: árbol limpio y
+    (PR mergeado según gh, o rama remota inexistente con la punta contenida en la
+    base). Nunca toca tickets con un job corriendo en esta máquina.
   - lista las ramas de tickets activas en origin (BRANCH_TYPES) con su PR
 
   --no-gh   no consulta PRs en GitHub
@@ -115,14 +115,17 @@ _sync_load_prs() {
 }
 
 _sync_worktrees() {
-  local dir=$1 repo=$2 wt_root path branch base reason
+  local dir=$1 repo=$2 wt_root path branch base reason busy
   local -n _prs=$3
-  wt_root=$WS_ROOT/.worktrees/$repo
+  wt_root=$WS_ROOT/.worktrees
   base=$(cfg BASE_BRANCH)
   g "$dir" worktree prune
   [[ -d $wt_root ]] || return 0
+  busy=$(_queue_running_tickets 2>/dev/null || true)
   while IFS=$'\t' read -r path branch; do
     [[ $path == "$wt_root"/* && -n $branch ]] || continue
+    # un job en curso puede tener worktrees todavía sin commits: no se tocan
+    if grep -qxF "${branch#*/}" <<<"$busy"; then continue; fi
     reason=''
     if [[ ${_prs[$branch]:-} == *" MERGED"* ]]; then
       reason="PR mergeado"
@@ -137,6 +140,7 @@ _sync_worktrees() {
       continue
     fi
     g "$dir" worktree remove "$path"
+    rmdir "$(dirname "$path")" 2>/dev/null || true
     log_ok "$repo: worktree $branch eliminado ($reason)"
   done < <(git_worktrees "$dir")
 }

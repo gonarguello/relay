@@ -1,18 +1,18 @@
 # shellcheck shell=bash
-# relay dispatch <TICKET> <repo> [agente] — delega la implementación al nodo remoto.
+# relay dispatch <TICKET> [agente] — delega el ticket al nodo remoto.
 
 cmd_dispatch_usage() {
   cat <<'EOF'
-Uso: relay dispatch <TICKET> <repo> [agente]
+Uso: relay dispatch <TICKET> [agente]
 
-Pushea la rama del ticket (docs y repo) y encola la implementación en el nodo remoto
-(REMOTE_MACHINE). El agente corre interactivo en un worktree aislado y aparece en
-herdr-app, en el space relay-<workspace>.
+Pushea la rama del ticket en docs (y en los repos de código donde ya exista) y encola
+la implementación en el nodo remoto (REMOTE_MACHINE). El agente trabaja en un directorio
+del ticket con un worktree de cada repo del workspace, decide qué repos tocar, y al
+cerrar se pushean solo los repos donde commiteó.
 
   agente   adaptador a usar (default: DEFAULT_AGENT; validado contra ALLOWED_AGENTS)
 
-Requiere: la rama del ticket en docs (relay init) y en el repo (relay branch), sin
-cambios sin commitear.
+Requiere: la rama del ticket en docs con su spec (relay init), sin cambios sin commitear.
 EOF
 }
 
@@ -25,54 +25,55 @@ cmd_dispatch() {
       *) args+=("$1"); shift ;;
     esac
   done
-  if ((${#args[@]} < 2 || ${#args[@]} > 3)); then
+  if ((${#args[@]} < 1 || ${#args[@]} > 2)); then
     cmd_dispatch_usage >&2
     exit 2
   fi
-  local ticket=${args[0]} repo agent branch docs code docs_url repo_url
+  local ticket=${args[0]} agent branch docs repo dir
   ticket_valid "$ticket" || die "ticket inválido '$ticket' (formato: ABC-123)"
   ws_load
-  repo=$(ws_resolve_code_repo "${args[1]}")
-  agent=$(agent_resolve "${args[2]:-}" DEFAULT_AGENT)
+  agent=$(agent_resolve "${args[1]:-}" DEFAULT_AGENT)
   docs=$WS_DOCS
-  code=$WS_ROOT/$repo
 
-  # --- validación ---
-  git_require_repo "$code"
+  # --- validación (nada se modifica hasta acá) ---
+  git_has_origin "$docs" || die "$WS_DOCS_NAME no tiene remote origin"
   branch=$(ticket_branch_in_repo "$docs" "$ticket") ||
     die "$ticket no tiene rama en $WS_DOCS_NAME (relay init $ticket)"
-  git_local_branch_exists "$code" "$branch" || git_remote_branch_exists "$code" "$branch" ||
-    die "$repo no tiene la rama $branch (relay branch $ticket ${WS_REPO_ALIAS[$repo]})"
-  git_has_origin "$docs" || die "$WS_DOCS_NAME no tiene remote origin"
-  git_has_origin "$code" || die "$repo no tiene remote origin"
-  local d
-  for d in "$docs" "$code"; do
-    if [[ $(git_current_branch "$d") == "$branch" ]]; then
-      git_require_clean "$d"
+  local ref
+  ref=$(git_best_ref "$docs" "$branch")
+  git_path_exists_at "$docs" "$ref" "tickets/$ticket/spec.md" ||
+    die "la rama $branch de $WS_DOCS_NAME no tiene tickets/$ticket/spec.md"
+  # repos a pushear: docs + los de código que ya tengan la rama local
+  local -a push_dirs=("$docs") url_pairs=()
+  for repo in "${WS_REPOS[@]}"; do
+    dir=$WS_ROOT/$repo
+    if ! git_is_repo "$dir"; then
+      log_warn "$repo no está clonado acá; el nodo remoto lo usa solo si ya lo tiene"
+      continue
     fi
+    if git_has_origin "$dir"; then url_pairs+=("$repo=$(g "$dir" remote get-url origin)"); fi
+    if git_local_branch_exists "$dir" "$branch"; then push_dirs+=("$dir"); fi
+  done
+  for dir in "${push_dirs[@]}"; do
+    if [[ $(git_current_branch "$dir") == "$branch" ]]; then git_require_clean "$dir"; fi
   done
   remote_check
 
   # --- push ---
-  local d_ref
-  for d in "$docs" "$code"; do
-    d_ref=$branch
-    if ! git_local_branch_exists "$d" "$branch"; then continue; fi
-    g "$d" push -q -u origin "$d_ref" || die "no pude pushear $branch en $(basename "$d")"
-    log_ok "$(basename "$d"): $branch pusheada"
+  for dir in "${push_dirs[@]}"; do
+    git_push_branch "$dir" "$branch" || die "no pude pushear $branch en $(basename "$dir")"
+    log_ok "$(basename "$dir"): $branch pusheada"
   done
-  docs_url=$(g "$docs" remote get-url origin)
-  repo_url=$(g "$code" remote get-url origin)
 
   # --- ventana + cola ---
   ensure_remote_space "$WS_NAME"
   local id
   id=$(remote_worker enqueue implement \
-    "TICKET=$ticket" "WORKSPACE=$WS_NAME" "REPO=$repo" "BRANCH=$branch" "AGENT=$agent" \
-    "DOCS_URL=$docs_url" "REPO_URL=$repo_url" ORIGIN=cli) ||
+    "TICKET=$ticket" "WORKSPACE=$WS_NAME" "BRANCH=$branch" "AGENT=$agent" \
+    "DOCS_URL=$(g "$docs" remote get-url origin)" "REPO_URLS=$(join_by , "${url_pairs[@]}")" ORIGIN=cli) ||
     die "no pude encolar el job en $(remote_machine)"
-  log_ok "encolado $id: $ticket en $repo con $agent ($(remote_machine))"
-  log_info "lo ves en herdr-app → space relay-$WS_NAME (o: relay status)"
-  relay_log "dispatch $ticket repo=$repo agent=$agent job=$id"
+  log_ok "encolado $id: $ticket con $agent ($(remote_machine)); el agente decide qué repos tocar"
+  log_info "lo ves en herdr-app → space relay-$WS_NAME (o: relay status --remote)"
+  relay_log "dispatch $ticket agent=$agent job=$id"
   printf '%s\n' "$id"
 }

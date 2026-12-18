@@ -1,6 +1,6 @@
 #!/usr/bin/env bats
-# relay-worker de punta a punta con hc y agente falsos: clona, crea worktrees, lanza,
-# supervisa y cierra el job según lo que reporte `relay finish`.
+# relay-worker de punta a punta con hc y agente falsos: clona, arma el directorio del
+# ticket (un worktree por repo), lanza, supervisa y cierra según `relay finish`.
 
 load helpers
 
@@ -17,39 +17,71 @@ setup() {
 }
 
 teardown() {
-  pkill -f "$FAKE_HC_DIR" 2>/dev/null || true
   for p in "$FAKE_HC_DIR"/terms/*.pid; do [[ -f $p ]] && kill "$(cat "$p")" 2>/dev/null || true; done
 }
 
 enqueue_ticket() {
-  "$W" enqueue implement TICKET="${1:-ACME-1}" WORKSPACE=acme REPO="${2:-acme-api}" BRANCH="feat/${1:-ACME-1}" \
-    AGENT=claude DOCS_URL="$REMOTES/acme-docs.git" REPO_URL="$REMOTES/acme-api.git"
+  "$W" enqueue implement TICKET="${1:-ACME-1}" WORKSPACE=acme BRANCH="feat/${1:-ACME-1}" \
+    AGENT=claude DOCS_URL="$REMOTES/acme-docs.git" REPO_URLS="$(repo_urls)"
 }
 
-@test "implement completo: clona, worktrees, lanza al agente y cierra con finished" {
+@test "implement: directorio del ticket con todos los repos; se pushea solo lo tocado" {
   id=$(enqueue_ticket)
   run "$W" run-slot 1
   [ "$status" -eq 0 ]
   [ "$(cat "$RELAY_STATE_DIR/jobs/$id/result")" = finished ]
-  # el trabajo del agente llegó a origin
-  git --git-dir="$REMOTES/acme-api.git" log feat/ACME-1 --format=%s | grep -q 'trabajo del agente falso'
-  # clones principales en la base y worktrees por ticket
-  [ "$(current_branch "$RWS/acme-api")" = main ]
-  [ "$(current_branch "$RWS/.worktrees/acme-api/ACME-1")" = feat/ACME-1 ]
-  [ -f "$RWS/.worktrees/acme-docs/ACME-1/tickets/ACME-1/spec.md" ]
-  # lanzamiento: nombre, cwd, labels, entorno y argv del adaptador
   RWS=$(cd "$RWS" && pwd -P)   # relay usa rutas físicas (/var → /private/var en macOS)
+  T=$RWS/.worktrees/ACME-1
+  # un worktree por repo, todos en la rama del ticket; clones principales sin tocar
+  [ "$(current_branch "$T/acme-docs")" = feat/ACME-1 ]
+  [ "$(current_branch "$T/acme-api")" = feat/ACME-1 ]
+  [ "$(current_branch "$T/acme-web")" = feat/ACME-1 ]
+  [ "$(current_branch "$RWS/acme-api")" = main ]
+  # el agente trabajó desde el directorio del ticket
+  [ "$(cat "$FAKE_HC_DIR/agent.cwd")" = "$T" ]
+  # solo acme-api tiene commits → solo esa rama llega a origin
+  git --git-dir="$REMOTES/acme-api.git" log feat/ACME-1 --format=%s | grep -q 'agente falso en acme-api'
+  ! remote_has_branch acme-web feat/ACME-1
+  [ "$(cat "$RELAY_STATE_DIR/jobs/$id/repos")" = acme-api ]
+  # lanzamiento: nombre, cwd, labels, entorno y argv del adaptador
   line=$(grep '^acme-1|' "$FAKE_HC_DIR/runs.log")
-  [[ $line == "acme-1|$RWS/.worktrees/acme-api/ACME-1|"* ]]
+  [[ $line == "acme-1|$T|"* ]]
   [[ $line == *'"relay.ticket":"ACME-1"'* ]]
-  [[ $line == *'"relay.role":"implement"'* ]]
   [[ $line == *"env RELAY_TICKET=ACME-1 RELAY_JOB_ID=$id RELAY_NODE=remote RELAY_WORKSPACE=acme claude --dangerously-skip-permissions --session-id "* ]]
   [[ $(cat "$RELAY_STATE_DIR/jobs/$id/session_id") =~ ^[0-9a-f-]{36}$ ]]
-  grep -q 'skill `relay-protocol`' "$FAKE_HC_DIR/agent.log"
-  [ "$(cat "$RELAY_STATE_DIR/jobs/$id/summary")" = "agente falso listo" ]
-  # la cola quedó vacía
+  grep -q 'código: acme-api, acme-web' "$FAKE_HC_DIR/agent.log"
   [ -z "$(ls "$RELAY_STATE_DIR/queue/running")" ]
-  [ -z "$(ls "$RELAY_STATE_DIR/queue/pending")" ]
+}
+
+@test "el agente puede tocar varios repos" {
+  export FAKE_AGENT_REPOS="acme-api acme-web"
+  id=$(enqueue_ticket)
+  "$W" run-slot 1
+  remote_has_branch acme-api feat/ACME-1
+  remote_has_branch acme-web feat/ACME-1
+  [ "$(sort "$RELAY_STATE_DIR/jobs/$id/repos" | tr '\n' ' ')" = "acme-api acme-web " ]
+}
+
+@test "reusa una rama de código que ya existe en origin" {
+  d=$(other_clone acme-web)
+  git -C "$d" checkout -q -b feat/ACME-1
+  echo previo >"$d/previo.txt"; git -C "$d" add previo.txt; git -C "$d" commit -q -m previo
+  git -C "$d" push -q origin feat/ACME-1 2>/dev/null
+  enqueue_ticket >/dev/null
+  "$W" run-slot 1
+  [ -f "$RWS/.worktrees/ACME-1/acme-web/previo.txt" ]
+}
+
+@test "migra un worktree del layout anterior (.worktrees/<repo>/<T>)" {
+  # simula un job viejo: clone + worktree en el layout anterior
+  mkdir -p "$RWS"
+  git clone -q "$REMOTES/acme-api.git" "$RWS/acme-api" 2>/dev/null
+  git -C "$RWS/acme-api" worktree add -q -b feat/ACME-1 "$RWS/.worktrees/acme-api/ACME-1" origin/main
+  id=$(enqueue_ticket)
+  "$W" run-slot 1
+  [ "$(cat "$RELAY_STATE_DIR/jobs/$id/result")" = finished ]
+  [ ! -d "$RWS/.worktrees/acme-api" ]
+  [ -d "$RWS/.worktrees/ACME-1/acme-api" ]
 }
 
 @test "usa el space guardado como label herdr.space" {
@@ -72,7 +104,7 @@ enqueue_ticket() {
   "$W" cancel "$id"
   wait "$slot"
   [ "$(cat "$RELAY_STATE_DIR/jobs/$id/result")" = failed ]
-  grep -q 'diálogo conocido' "$RELAY_STATE_DIR/jobs/$id/log"
+  grep -q 'diálogo conocido (blocked/permission: trust this folder)' "$RELAY_STATE_DIR/jobs/$id/log"
 }
 
 @test "si la terminal termina sin relay finish, el job falla" {
@@ -83,22 +115,23 @@ enqueue_ticket() {
   grep -q 'sin relay finish' "$RELAY_STATE_DIR/jobs/$id/log"
 }
 
-@test "un repo fuera de REPOS falla sin lanzar agente y el slot sigue con el próximo" {
-  id1=$(enqueue_ticket ACME-1 acme-otro)
+@test "falla claro si la rama de docs no está en origin, y el slot sigue con el próximo" {
+  (cd "$WS" && "$RELAY" init ACME-9) 2>/dev/null   # sin push
+  id1=$(enqueue_ticket ACME-9)
   sleep 1
   id2=$(enqueue_ticket ACME-1)
   "$W" run-slot 1
   [ "$(cat "$RELAY_STATE_DIR/jobs/$id1/result")" = failed ]
+  grep -q 'no existe en origin' "$RELAY_STATE_DIR/jobs/$id1/log"
   [ "$(cat "$RELAY_STATE_DIR/jobs/$id2/result")" = finished ]
 }
 
-@test "falla claro si la rama no está en origin" {
-  (cd "$WS" && "$RELAY" init ACME-9 api) 2>/dev/null   # sin push
-  id=$("$W" enqueue implement TICKET=ACME-9 WORKSPACE=acme REPO=acme-api BRANCH=feat/ACME-9 \
-    DOCS_URL="$REMOTES/acme-docs.git" REPO_URL="$REMOTES/acme-api.git")
+@test "un repo sin clonar y sin URL se saltea con aviso" {
+  id=$("$W" enqueue implement TICKET=ACME-1 WORKSPACE=acme BRANCH=feat/ACME-1 \
+    DOCS_URL="$REMOTES/acme-docs.git" REPO_URLS="acme-api=$REMOTES/acme-api.git")
   "$W" run-slot 1
-  [ "$(cat "$RELAY_STATE_DIR/jobs/$id/result")" = failed ]
-  grep -q 'no existe en origin' "$RELAY_STATE_DIR/jobs/$id/log"
+  [ "$(cat "$RELAY_STATE_DIR/jobs/$id/result")" = finished ]
+  grep -q 'acme-web no está clonado' "$RELAY_STATE_DIR/jobs/$id/log"
 }
 
 @test "set-space guarda el id y etiqueta las terminales vivas del workspace" {
@@ -114,19 +147,32 @@ enqueue_ticket() {
   wait "$slot"
 }
 
-@test "lee la config nueva de origin aunque el clone remoto sea viejo" {
-  # primer job: crea los clones "remotos"
-  id=$(enqueue_ticket); "$W" run-slot 1
-  # la config cambia en origin (nuevo repo en REPOS) y el clone remoto no hizo fetch
-  sed -i.bak 's|^REPOS=.*|REPOS="acme-api:api acme-web:web acme-otro:otro"|' "$WS/acme-docs/.relay/project.conf"
+@test "lee la config nueva de origin aunque el clone remoto esté en otra rama" {
+  enqueue_ticket >/dev/null; "$W" run-slot 1
+  # la config cambia en origin y el clone remoto está en la rama de otro agente
+  sed -i.bak 's|^REPOS=.*|REPOS="acme-api:api"|' "$WS/acme-docs/.relay/project.conf"
+  rm "$WS/acme-docs/.relay/project.conf.bak"
   git -C "$WS/acme-docs" checkout -q main
-  git -C "$WS/acme-docs" commit -q -am "otro repo"
+  git -C "$WS/acme-docs" commit -q -am "solo api"
   git -C "$WS/acme-docs" push -q origin main 2>/dev/null
   git -C "$RWS/acme-docs" checkout -q -b rama-de-otro-agente
-  run_id=$("$W" enqueue implement TICKET=ACME-1 WORKSPACE=acme REPO=acme-otro BRANCH=feat/ACME-1 \
-    DOCS_URL="$REMOTES/acme-docs.git" REPO_URL="$REMOTES/acme-api.git")
+  (cd "$WS" && "$RELAY" init ACME-2) 2>/dev/null
+  git -C "$WS/acme-docs" push -q -u origin feat/ACME-2 2>/dev/null
+  id=$(enqueue_ticket ACME-2)
   "$W" run-slot 1
-  # pasó la validación de REPOS (antes fallaba con "no está en REPOS")
-  ! grep -q 'no está en REPOS' "$RELAY_STATE_DIR/jobs/$run_id/log"
-  grep -q 'config del proyecto: acme-docs@origin' "$RELAY_STATE_DIR/jobs/$run_id/log"
+  grep -q 'config del proyecto: acme-docs@origin' "$RELAY_STATE_DIR/jobs/$id/log"
+  grep -q 'repos: acme-api)' "$RELAY_STATE_DIR/jobs/$id/log"
+  [ "$(current_branch "$RWS/acme-docs")" = rama-de-otro-agente ]
+}
+
+@test "no confunde un cierre rápido con una terminal muerta (carrera finish/exit)" {
+  # el agente falso cierra apenas arranca; repetimos para cubrir la ventana de la carrera
+  for t in ACME-11 ACME-12 ACME-13 ACME-14 ACME-15; do
+    (cd "$WS" && "$RELAY" init "$t") 2>/dev/null
+    git -C "$WS/acme-docs" push -q -u origin "feat/$t" 2>/dev/null
+    git -C "$WS/acme-docs" checkout -q main
+    enqueue_ticket "$t" >/dev/null
+  done
+  "$W" run-slot 1
+  [ "$(cat "$RELAY_STATE_DIR"/jobs/*/result | sort | uniq -c | tr -s ' ')" = " 5 finished" ]
 }

@@ -53,30 +53,35 @@ setup() {
   [[ $output != *"no-ticket"* ]]
 }
 
-@test "sync borra worktrees mergeados y conserva los activos o con cambios" {
-  local api=$WS/acme-api wt=$WS/.worktrees/acme-api
-  # merged: rama con commit, pusheada, mergeada a main y borrada en origin
-  git -C "$api" worktree add -q -b feat/ACME-3 "$wt/ACME-3" main
-  echo f >"$wt/ACME-3/f.txt"
-  git -C "$wt/ACME-3" add f.txt
-  git -C "$wt/ACME-3" commit -q -m f
-  git -C "$wt/ACME-3" push -q -u origin feat/ACME-3 2>/dev/null
+@test "sync borra worktrees mergeados y conserva los activos, con cambios o con job en curso" {
+  local api=$WS/acme-api wt=$WS/.worktrees
+  # mergeado: rama con commit, pusheada, mergeada a main y borrada en origin
+  git -C "$api" worktree add -q -b feat/ACME-3 "$wt/ACME-3/acme-api" main
+  echo f >"$wt/ACME-3/acme-api/f.txt"
+  git -C "$wt/ACME-3/acme-api" add f.txt
+  git -C "$wt/ACME-3/acme-api" commit -q -m f
+  git -C "$wt/ACME-3/acme-api" push -q -u origin feat/ACME-3 2>/dev/null
   git -C "$api" merge -q --ff-only feat/ACME-3
   git -C "$api" push -q origin main 2>/dev/null
   git -C "$api" push -q origin --delete feat/ACME-3 2>/dev/null
   # activo: rama en origin
-  git -C "$api" worktree add -q -b feat/ACME-4 "$wt/ACME-4" main
-  git -C "$wt/ACME-4" push -q -u origin feat/ACME-4 2>/dev/null
-  # mergeado pero con cambios locales
-  git -C "$api" worktree add -q -b feat/ACME-5 "$wt/ACME-5" main
-  echo wip >"$wt/ACME-5/wip.txt"
+  git -C "$api" worktree add -q -b feat/ACME-4 "$wt/ACME-4/acme-api" main
+  git -C "$wt/ACME-4/acme-api" push -q -u origin feat/ACME-4 2>/dev/null
+  # sin commits ni remoto (repo que el agente no tocó) pero con cambios locales
+  git -C "$api" worktree add -q -b feat/ACME-5 "$wt/ACME-5/acme-api" main
+  echo wip >"$wt/ACME-5/acme-api/wip.txt"
+  # sin commits ni remoto, pero con un job corriendo para ese ticket
+  git -C "$api" worktree add -q -b feat/ACME-6 "$wt/ACME-6/acme-api" main
+  mkdir -p "$RELAY_STATE_DIR/queue/running"
+  printf 'JOB_ID="j1"\nTICKET="ACME-6"\n' >"$RELAY_STATE_DIR/queue/running/j1.job"
   run "$RELAY" sync
   [ "$status" -eq 0 ]
   [ ! -d "$wt/ACME-3" ]
   [[ $output == *"worktree feat/ACME-3 eliminado"* ]]
-  [ -d "$wt/ACME-4" ]
-  [ -d "$wt/ACME-5" ]
+  [ -d "$wt/ACME-4/acme-api" ]
+  [ -d "$wt/ACME-5/acme-api" ]
   [[ $output == *"feat/ACME-5 está mergeado pero tiene cambios"* ]]
+  [ -d "$wt/ACME-6/acme-api" ]
 }
 
 @test "status muestra repos y tickets con estado derivado" {

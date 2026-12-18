@@ -173,3 +173,24 @@ git_worktrees() {
     esac
   done < <(git -C "$dir" worktree list --porcelain; echo)
 }
+
+# git_worktree_of_branch <dir> <rama> → ruta del worktree (incluido el principal) que la tiene.
+git_worktree_of_branch() {
+  local path branch
+  while IFS=$'\t' read -r path branch; do
+    if [[ $branch == "$2" ]]; then
+      printf '%s' "$path"
+      return 0
+    fi
+  done < <(git_worktrees "$1")
+  return 0
+}
+
+# git_push_branch <dir> <rama> — push -u a origin. Conserva el código de salida y, si falla,
+# muestra el error sin el ruido "remote: Create a pull request…" de GitHub.
+git_push_branch() {
+  local out
+  if out=$(git -C "$1" push -q -u origin "$2" 2>&1); then return 0; fi
+  grep -v '^remote:' <<<"$out" >&2 || true
+  return 1
+}

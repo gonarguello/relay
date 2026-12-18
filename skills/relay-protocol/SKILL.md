@@ -1,6 +1,6 @@
 ---
 name: relay-protocol
-description: Reglas de trabajo para un agente que implementa un ticket dentro de relay (spec.md en docs, worktree por ticket, preguntas al humano y cierre con `relay finish`). Usar siempre que el prompt pida esta skill o mencione relay, RELAY_TICKET o `relay finish`.
+description: Reglas de trabajo para un agente que implementa un ticket dentro de relay (spec.md en docs, un directorio por ticket con un worktree por repo, preguntas al humano y cierre con `relay finish`). Usar siempre que el prompt pida esta skill o mencione relay, RELAY_TICKET o `relay finish`.
 ---
 
 # Protocolo de relay
@@ -16,9 +16,20 @@ puede continuar tu trabajo a partir de eso.
 2. La spec es la fuente de verdad. Lo que está en "Fuera de alcance" no se hace.
 3. Revisá el estado del repo (`git status`, `git log --oneline -10`) antes de tocar nada.
 
+## Qué repos tocar
+
+El directorio del ticket tiene un worktree de cada repo del proyecto, todos en la rama del
+ticket. Decidir qué repos cambian es parte de tu trabajo:
+
+- Tocá solo los repos que la spec realmente necesita. No hagas cambios "de paso" en otros.
+- Antes de cerrar, dejá en `spec.md` → "Repos afectados" la lista final de repos que
+  modificaste, con una línea de por qué cada uno.
+- Un repo donde no commiteás no se publica: su rama local se descarta sola.
+
 ## Mientras trabajás
 
-- Trabajá solo en el directorio del worktree que te indicaron y en la rama del ticket.
+- Trabajá solo dentro del directorio del ticket y en la rama del ticket.
+- Cada repo es un repositorio git independiente: hacé `git add`/`commit` dentro de cada uno.
 - Commits atómicos con el ticket en el mensaje: `feat(ABC-12): …`, `fix(ABC-12): …`.
 - No toques `.env`, secretos ni configuración local de la máquina.
 - No hagas push a la rama base, no reescribas historia publicada (`push --force`) y
@@ -41,15 +52,15 @@ Las decisiones técnicas internas sí las tomás vos: dejalas explicadas en los 
 
 ## Al terminar
 
-Ejecutá desde el worktree:
+Ejecutá desde el directorio del ticket:
 
 ```sh
 relay finish ok "<resumen de una línea>"
 ```
 
-`relay finish ok` valida según el nivel configurado, commitea lo que quede, y pushea código
-y docs. Si la validación falla, el comando sale con error y **no** cierra: corregí y volvé a
-ejecutarlo. No lo esquives.
+`relay finish ok` valida cada repo que tocaste, commitea lo que quede y pushea esos repos y
+los docs. Si una validación falla, el comando sale con error y **no** cierra: corregí y
+volvé a ejecutarlo. No lo esquives.
 
 Si no podés completar la tarea (bloqueo técnico, falta acceso, la spec se contradice):
 

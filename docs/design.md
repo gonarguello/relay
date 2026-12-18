@@ -1,6 +1,6 @@
 # relay — Documento de diseño
 
-> Estado: v0.4 · 2026-12-18 · F0, F1 y F2 completadas — ver §18 y §19
+> Estado: v0.5 · 2026-12-18 · F0, F1 y F2 completadas; tickets multi-repo (el agente decide qué repos toca) — ver §9 y §19
 > Alcance: spec de implementación. Lo que acá no está definido no se implementa sin actualizar este documento.
 
 ## 1. Objetivo
@@ -31,6 +31,7 @@
 | D8 | Repo del framework: `~/Documents/Workspace/relay`. |
 | D9 | Agentes con permisos salteados **en ambos nodos** (`--dangerously-skip-permissions` / `--dangerously-bypass-approvals-and-sandbox`). Riesgo aceptado. |
 | D10 | Los proyectos existentes se normalizan aparte; relay no se adapta a convenciones legacy. |
+| D12 | **El ticket es del workspace, no de un repo.** `dispatch` no recibe repo: el agente trabaja en un directorio del ticket con un worktree por repo, decide cuáles toca y `relay finish` pushea solo los que tienen commits (opción A, implícita). La decisión queda en `spec.md` → "Repos afectados". |
 | D11 | **Agnóstico al modelo/agente** vía adaptadores. v1 soporta Claude Code y Codex CLI; otros se agregan con un adaptador nuevo sin tocar el core. |
 
 ## 3. Topología
@@ -69,7 +70,7 @@
 - **Origen de la config**: en local manda el árbol de trabajo (salvo que el checkout esté en una rama sin config). En el nodo remoto se lee **siempre de origin** con `git show` (previo `fetch`): los clones pueden estar compartidos con otro agente en otra rama y relay nunca cambia su checkout.
 - **Identidad entre máquinas**: el nombre de la carpeta (`acme`); la ruta se resuelve con `WORKSPACES_ROOT` de cada máquina.
 - **Repo por alias**: `relay dispatch ACME-12 api` acepta el alias (`api` → `acme-api`) o el nombre completo.
-- **Ramas**: `<tipo>/<TICKET>`, `tipo ∈ BRANCH_TYPES` (default `feat fix`). Misma rama en docs y en cada repo tocado.
+- **Ramas**: `<tipo>/<TICKET>`, `tipo ∈ BRANCH_TYPES` (default `feat fix`). Misma rama en docs y en cada repo tocado. En el nodo remoto la rama nace local en todos los repos; solo se publica donde el agente commiteó (D12).
 
 ## 5. Estructura del repo `relay`
 
@@ -162,9 +163,10 @@ ALLOWED_AGENTS="claude codex"    # agentes admitidos en el proyecto (vacío = to
 REVIEW_MODE=self                 # self | other
 MAX_REVIEW_ROUNDS=2
 MERGE_METHOD=squash              # squash | merge | rebase
-VALIDATE_MINIMAL="npm run lint"
+VALIDATE_MINIMAL="npm run lint"                  # default para todos los repos
 VALIDATE_STANDARD="npm run lint && npm test"
 VALIDATE_FULL="npm run lint && npm test && npm run e2e"
+VALIDATE_STANDARD_api="npm test -- --runInBand"   # por repo: VALIDATE_<NIVEL>_<alias> pisa al default
 ```
 
 ### 6.3 Equipo — `<x>-docs/.relay/team.conf` (versionado)
@@ -190,7 +192,7 @@ flag CLI > `RELAY_*` env > project.conf > machine.conf > default.
 └── logs/relay.log
 ```
 
-**`.job`** (KEY=VALUE): `JOB_ID, TYPE, WORKSPACE, TICKET, REPO, AGENT, ROUND, PR, RESUME_SESSION, CREATED_AT, ORIGIN (cli|bot|poll)`.
+**`.job`** (KEY=VALUE): `JOB_ID, TYPE, WORKSPACE, TICKET, BRANCH, AGENT, DOCS_URL, REPO_URLS (repo=url,repo=url…), ROUND, PR, RESUME_SESSION, CREATED_AT, ORIGIN (cli|bot|poll)`. Valores restringidos a `[A-Za-z0-9._:/@+=,~_-]`.
 
 **Labels hc** de toda terminal de relay: `relay=1`, `relay.ticket`, `relay.job`, `relay.role` (`implement|resume|review|fix|followup|app`), `relay.workspace`, y `herdr.space=<id>` si el space existe. Permiten `hc events --label relay=1` y `hc ls` filtrado.
 
@@ -318,13 +320,16 @@ El worker hace `hc wait <t> --timeout 300` en un loop (una espera por iteración
 ## 9. Worktrees (iris)
 
 ```
-<WORKSPACES_ROOT>/<proyecto>/<repo>/                    ← clon principal (relay no cambia su checkout; puede estar compartido)
-<WORKSPACES_ROOT>/<proyecto>/.worktrees/<repo>/<TICKET> ← worktree por ticket (código y docs)
+<WORKSPACES_ROOT>/<proyecto>/<repo>/                     ← clon principal (relay no cambia su checkout; puede estar compartido)
+<WORKSPACES_ROOT>/<proyecto>/.worktrees/<TICKET>/        ← directorio del ticket = cwd del agente
+                                         ├── <x>-docs/   ← rama del ticket (debe existir en origin)
+                                         ├── <x>-api/    ← rama del ticket: la de origin si existe; si no, local desde origin/<base>
+                                         └── <x>-web/
 ```
 
-- `prepare_worktree`: `git fetch`; crea con `git worktree add` o actualiza con `pull --ff-only`.
-- Docs también usa worktree (`.worktrees/<x>-docs/<T>`) para no pelear por el checkout con varios workers.
-- Limpieza: al mergear, y en `relay sync`: `worktree prune` y se borra un worktree de `.worktrees/<repo>/` solo si su árbol está limpio **y** (el PR de su rama figura MERGED en gh, **o** la rama remota fue borrada y su punta está contenida en `origin/<base>`). Con squash-merge sin gh no hay forma segura de saberlo: se conserva.
+- `worktree_ensure`: `git fetch`; si la rama ya está en otro worktree de `.worktrees/` (p. ej. el layout anterior `.worktrees/<repo>/<T>`) y está limpio, lo **mueve** (`git worktree move`); si está en el clon principal u otro lugar, falla sin tocar nada.
+- Repos de `REPOS` sin clonar en el nodo: se clonan con la URL de `REPO_URLS`; sin URL, se saltean con aviso.
+- Limpieza: al mergear, y en `relay sync`: `worktree prune` y se borra un worktree de `.worktrees/` solo si **no hay un job corriendo para ese ticket**, su árbol está limpio **y** (el PR de su rama figura MERGED en gh, **o** la rama remota fue borrada y su punta está contenida en `origin/<base>`). Con squash-merge sin gh no hay forma segura de saberlo: se conserva.
 - En la Mac no hay worktrees (fuera de alcance v1).
 
 ## 10. Comandos
@@ -342,11 +347,11 @@ Valida todo antes de modificar nada (repos limpios, fetch, el ticket no tiene ra
 ### 10.2 `relay sync` — Local y remoto
 Por repo: `fetch --all --prune`; si está en `BASE_BRANCH` y limpio → `merge --ff-only`; `worktree prune` + limpieza de worktrees mergeados; listado de ramas `feat/*|fix/*` con ahead/behind, PR y labels.
 
-### 10.3 `relay dispatch <TICKET> <repo> [agent]` — Mac → iris
-1. Ramas del ticket existen; sin cambios sin commitear (si hay → sugerir `switch-remote`).
-2. `git push` de docs y repo.
+### 10.3 `relay dispatch <TICKET> [agente]` — Mac → iris
+1. La rama del ticket existe en docs con `tickets/<T>/spec.md`; sin cambios sin commitear en docs ni en los repos que ya tengan la rama (si hay → sugerir `switch-remote`).
+2. `git push` de docs y de las ramas de código que ya existan localmente (las demás las crea el nodo remoto si el agente las necesita).
 3. Asegura el space (§8.7).
-4. `hc exec --on iris relay-worker enqueue implement …`.
+4. `hc exec --on iris relay-worker enqueue implement TICKET BRANCH AGENT DOCS_URL REPO_URLS …`.
 5. Muestra job id y la tab donde verlo.
 
 ### 10.4 Preguntas del agente
@@ -376,9 +381,12 @@ Al detectar una pregunta, el worker:
 - **En frío** (`parked`): escribe `tickets/<T>/answer.md`, commit + push de docs y encola `resume` con `RESUME_SESSION=<session_id>`: `--resume` retoma con todo el contexto original (verificado en Claude). Si la sesión no existe → sesión nueva con spec + handover + question + answer.
 
 ### 10.6 `relay finish ok|parked|failed ["resumen"]` — lo llama el agente
-1. `ok`: valida según `VALIDATION_LEVEL`; si falla → error al agente (sale ≠ 0) para que corrija.
-2. Commit de restos (`chore(relay): pending changes`), push de código y docs.
-3. Escribe `jobs/<id>/status`.
+Desde el directorio del ticket o cualquiera de sus repos (en local: repos del workspace parados en la rama del ticket).
+1. **Repos tocados** = repos de código con cambios sin commitear o commits sobre `origin/<base>`. Los demás se ignoran (su rama local no se publica).
+2. `ok`: valida **todos** los tocados antes de modificar nada (`VALIDATE_<NIVEL>_<alias>`, si no `VALIDATE_<NIVEL>`); si alguno falla → error al agente (sale ≠ 0) y no commitea ni pushea nada.
+3. Por repo tocado: commit de restos (`chore(<T>): cambios pendientes…`) y push (código de salida real; el ruido `remote:` de GitHub se filtra).
+4. Docs: commit de `tickets/<T>` (y `ui-prototypes/<T>`) y push.
+5. Escribe `jobs/<id>/{status,summary,repos}`.
 Tras `implement ok`: notificación "listo para probar". **No** abre PR.
 
 ### 10.7 `relay switch-remote ["nota"]` — Mac
@@ -400,7 +408,9 @@ Junta insumos objetivos para la skill `relay-handover`: `git status`, `diff --st
 ### 10.10 `relay resume [--agent <nombre>] [TICKET]` — Local o remoto
 Ticket inferido por la rama si no se pasa. Abre el agente con el prompt `resume` (spec, handover, answer; seguir desde *Immediate Next Steps*). Si `handover.owner` ≠ este nodo → advierte y pide `--force`.
 
-### 10.11 `relay pr <TICKET> <repo> [--reviewer <alias>|--self]` — Local
+### 10.11 `relay pr <TICKET> [--reviewer <alias>|--self]` — Local
+Un PR por cada repo con la rama del ticket en origin, con links cruzados entre ellos y a la spec. El review loop evalúa el ticket completo (todos sus PRs) contra la spec.
+
 Sin cambios sin commitear ni `relay-wip/<T>` en origin → push → `gh pr create` (título `<T>: <título de spec>`, body = spec + links; labels `relay`, `relay:reviewing`) → self: `enqueue review round=1`; other: `gh pr edit --add-reviewer <handle>`, label `relay:waiting-review`.
 
 ### 10.12 `relay review <TICKET> continue|merge|takeover`
@@ -565,6 +575,7 @@ iris: 15 GB RAM, 4 cores. `MAX_WORKERS=2` por defecto; review y fix ocupan slot.
 | V10 | `codex resume <id> "<prompt>"` interactivo con contexto | F3 | sesión nueva con docs |
 | V11 | `hc label` posterior hace visible una terminal oculta | F2 | relanzar con label al abrir el space |
 | V12 | Elegir opción de `AskUserQuestion` con varias preguntas en un mismo diálogo | F3 | pedir a Claude una pregunta por diálogo (skill) |
+| V13 | Codex interactivo con cwd fuera de un repo git (`.worktrees/<T>/`) | F2 | cwd = worktree de docs |
 
 ## 19. Fases de implementación
 
@@ -585,7 +596,8 @@ iris: 15 GB RAM, 4 cores. `MAX_WORKERS=2` por defecto; review y fix ocupan slot.
 - **Pregunta en la ventana**: Claude usó `AskUserQuestion`; el worker la registró (`blocked/question` con el texto y opciones) y el humano la respondió en la tab de herdr-app. El agente siguió en caliente. Confirma D1 sin Telegram.
 - **Dependencias del worktree**: un worktree nuevo no tiene `node_modules`; el agente lo resolvió solo y corrió la suite (1163 tests). Pendiente evaluar `WORKTREE_SETUP_CMD` en project.conf (p. ej. `npm ci`) para no depender del criterio del agente ni repetir instalaciones.
 - **Validación vacía**: con `VALIDATE_*` vacío, `relay finish` avisa y no valida. Para el review loop (F5) conviene que cada proyecto lo defina.
-- **Ruido de push**: GitHub imprime "Create a pull request…" en cada push nuevo; se filtra en F7.
+- **Ruido de push**: GitHub imprime "Create a pull request…" en cada push nuevo; desde v0.5 `git_push_branch` lo filtra conservando el código de salida (antes un pipe lo perdía).
+- **Carrera finish/exit**: si el agente corría `relay finish` y salía entre dos lecturas del supervisor, el job se marcaba fallido. Corregido: ante una terminal terminada se relee el estado (test de regresión con 5 cierres rápidos). Era la inestabilidad vista una vez en F2.
 
 ## 20. Fuera de alcance (v1)
 

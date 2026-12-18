@@ -42,6 +42,8 @@ usage() {
 relay-worker — cola y ejecución de jobs (nodo remoto)
 
   enqueue <tipo> CLAVE=valor…   encola un job e inicia los slots libres; imprime el JOB_ID
+                                claves: TICKET WORKSPACE BRANCH AGENT DOCS_URL
+                                        REPO_URLS=repo=url,repo=url,…
   drain                         inicia un runner por cada slot libre (MAX_WORKERS)
   run-slot <n>                  (interno) procesa jobs mientras haya pendientes
   run-job <archivo.job>         ejecuta un job en primer plano (debug)
@@ -85,10 +87,25 @@ ensure_clone() {
   log_ok "clonado $(basename "$dir")"
 }
 
-# worktree_ensure <repo-dir> <worktree> <rama> — crea o actualiza el worktree del ticket.
+# worktree_ensure <repo-dir> <worktree> <rama> [crear:0|1] — deja <worktree> en <rama>.
+# Si la rama no existe: con crear=1 nace local desde origin/<base> (se pushea solo si el
+# agente commitea algo); con crear=0 falla. Si la rama ya está en otro worktree de
+# .worktrees/ (p. ej. el layout anterior .worktrees/<repo>/<T>), lo mueve.
 worktree_ensure() {
-  local dir=$1 wt=$2 branch=$3
+  local dir=$1 wt=$2 branch=$3 create=${4:-0} base other
+  base=$(cfg BASE_BRANCH)
   git_fetch_or_die "$dir"
+  other=$(git_worktree_of_branch "$dir" "$branch")
+  if [[ -n $other && $other != "$wt" ]]; then
+    if [[ $other == "$WS_ROOT/.worktrees/"* ]] && git_is_clean "$other"; then
+      mkdir -p "$(dirname "$wt")"
+      g "$dir" worktree move "$other" "$wt"
+      rmdir "$(dirname "$other")" 2>/dev/null || true
+      log_info "$(basename "$dir"): worktree de $branch movido a $wt"
+    else
+      die "$(basename "$dir"): la rama $branch está en uso en $other; liberala antes de despachar"
+    fi
+  fi
   if [[ -d $wt ]]; then
     [[ $(git_current_branch "$wt") == "$branch" ]] || die "$wt no está en $branch"
     git_is_clean "$wt" || die "$wt tiene cambios sin commitear; revisalo antes de re-ejecutar"
@@ -105,6 +122,9 @@ worktree_ensure() {
     fi
   elif git_remote_branch_exists "$dir" "$branch"; then
     g "$dir" worktree add -q --track -b "$branch" "$wt" "origin/$branch"
+  elif ((create)); then
+    git_remote_branch_exists "$dir" "$base" || die "$(basename "$dir"): no existe origin/$base"
+    g "$dir" worktree add -q --no-track -b "$branch" "$wt" "origin/$base"
   else
     die "$(basename "$dir"): la rama $branch no existe en origin (¿se pusheó?)"
   fi
@@ -117,44 +137,57 @@ notify() { # <nivel> <job_id> <mensaje> — F3 suma Telegram
 # --- ejecución de un job ----------------------------------------------------------------
 
 job_execute() {
-  local id=${JOB[JOB_ID]} t=${JOB[TICKET]} wsname=${JOB[WORKSPACE]} repo=${JOB[REPO]:-} branch=${JOB[BRANCH]:-}
+  local id=${JOB[JOB_ID]} t=${JOB[TICKET]} wsname=${JOB[WORKSPACE]} branch=${JOB[BRANCH]:-}
   local root docs_name
-  [[ -n $repo && -n $branch ]] || die "el job no trae REPO y BRANCH"
+  [[ -n $branch ]] || die "el job no trae BRANCH"
   root=$(ws_root_for "$wsname")
   docs_name=$(basename "${JOB[DOCS_URL]:-}" .git)
 
-  # 1. clones y config del proyecto
+  # 1. docs y config del proyecto
   if [[ -n $docs_name ]]; then
     ensure_clone "$root/$docs_name" "${JOB[DOCS_URL]}"
     # fetch antes de leer la config: puede haber cambiado en origin (o el clone ser viejo)
     git_fetch_or_die "$root/$docs_name"
   fi
-  ensure_clone "$root/$repo" "${JOB[REPO_URL]:-}"
   ws_load "$root"
-  if [[ $(git_current_branch "$WS_DOCS") == "$(cfg BASE_BRANCH)" ]] && git_is_clean "$WS_DOCS"; then
-    g "$WS_DOCS" merge -q --ff-only "origin/$(cfg BASE_BRANCH)" || true
-  fi
   job_log "$id" "config del proyecto: $WS_CONF_SOURCE"
-  [[ -n ${WS_REPO_ALIAS[$repo]+x} ]] || die "$repo no está en REPOS del proyecto"
 
-  # 2. worktrees
-  local wt_code="$WS_ROOT/.worktrees/$repo/$t" wt_docs="$WS_ROOT/.worktrees/$WS_DOCS_NAME/$t"
-  worktree_ensure "$WS_ROOT/$repo" "$wt_code" "$branch"
-  worktree_ensure "$WS_DOCS" "$wt_docs" "$branch"
-  [[ -f $wt_docs/tickets/$t/spec.md ]] || die "no existe tickets/$t/spec.md en la rama $branch de docs"
+  # 2. directorio del ticket: un worktree por repo (docs + todos los de REPOS).
+  #    El agente decide qué repos toca; relay finish pushea solo los que tengan commits.
+  local tdir="$WS_ROOT/.worktrees/$t" repo pair
+  local -A urls=()
+  local -a pairs=() repos=()
+  IFS=',' read -ra pairs <<<"${JOB[REPO_URLS]:-}"
+  for pair in "${pairs[@]}"; do
+    [[ $pair == *=* ]] || continue
+    urls[${pair%%=*}]=${pair#*=}
+  done
+  worktree_ensure "$WS_DOCS" "$tdir/$WS_DOCS_NAME" "$branch" 0
+  [[ -f $tdir/$WS_DOCS_NAME/tickets/$t/spec.md ]] || die "no existe tickets/$t/spec.md en la rama $branch de docs"
+  for repo in "${WS_REPOS[@]}"; do
+    if [[ ! -d $WS_ROOT/$repo/.git && -z ${urls[$repo]:-} ]]; then
+      job_log "$id" "$repo no está clonado y el job no trae su URL: el agente no lo va a ver"
+      continue
+    fi
+    ensure_clone "$WS_ROOT/$repo" "${urls[$repo]:-}"
+    worktree_ensure "$WS_ROOT/$repo" "$tdir/$repo" "$branch" 1
+    repos+=("$repo")
+  done
+  ((${#repos[@]})) || die "no hay ningún repo de código disponible para el ticket"
+  job_log "$id" "directorio del ticket: $tdir (repos: ${repos[*]})"
 
   # 3. agente
-  local agent sid='' prompt extra_docs='' f
+  local agent sid='' prompt extra_docs='' f tdocs="$tdir/$WS_DOCS_NAME/tickets/$t"
   agent=$(agent_resolve "${JOB[AGENT]:-}" DEFAULT_AGENT)
   agent_load "$agent"
   has_cmd "$AGENT_BIN" || die "$AGENT_BIN no está instalado en este nodo"
   if [[ $AGENT_SESSION_MODE == preassign ]]; then sid=$(new_session_id); fi
   for f in handover.md question.md answer.md; do
-    if [[ -f $wt_docs/tickets/$t/$f ]]; then extra_docs+=", $f"; fi
+    if [[ -f $tdocs/$f ]]; then extra_docs+=", $f"; fi
   done
   prompt=$(render_template "$(ws_template "prompts/${JOB[TYPE]}.md")" \
-    TICKET "$t" JOB_ID "$id" REPO "$repo" BRANCH "$branch" WORKTREE "$wt_code" \
-    TICKET_DOCS "$wt_docs/tickets/$t" EXTRA_DOCS "$extra_docs" \
+    TICKET "$t" JOB_ID "$id" BRANCH "$branch" TICKET_DIR "$tdir" DOCS_REPO "$WS_DOCS_NAME" \
+    REPOS "$(join_by ', ' "${repos[@]}")" TICKET_DOCS "$tdocs" EXTRA_DOCS "$extra_docs" \
     QUESTION_MODE "$AGENT_QUESTION_MODE" VALIDATION_LEVEL "$(cfg VALIDATION_LEVEL)")
 
   local -a argv=() labels=()
@@ -169,7 +202,7 @@ job_execute() {
     hc_kill_rm "$name"
   fi
   since=$(date +%s)
-  addr=$(hc_run_bg "$name" "$wt_code" labels \
+  addr=$(hc_run_bg "$name" "$tdir" labels \
     env "RELAY_TICKET=$t" "RELAY_JOB_ID=$id" "RELAY_NODE=$(cfg NODE)" "RELAY_WORKSPACE=$wsname" \
     "${argv[@]}") || die "hc no pudo lanzar el agente"
   local jd
@@ -177,9 +210,9 @@ job_execute() {
   printf '%s\n' "$addr" >"$jd/terminal"
   printf '%s\n' "$agent" >"$jd/agent"
   if [[ -n $sid ]]; then printf '%s\n' "$sid" >"$jd/session_id"; fi
-  job_log "$id" "agente $agent lanzado en $addr ($wt_code)"
+  job_log "$id" "agente $agent lanzado en $addr ($tdir)"
 
-  job_supervise "$id" "$addr" "$wt_code" "$since"
+  job_supervise "$id" "$addr" "$tdir" "$since"
 }
 
 # Supervisa al agente hasta que declare su resultado con `relay finish`.
@@ -196,6 +229,8 @@ job_supervise() {
     tsv=$(hc_status_tsv "$term")
     IFS=$'\t' read -r state status kind msg _turn <<<"$tsv"
     if [[ $state != live ]]; then
+      # carrera: el agente pudo correr `relay finish` y salir entre las dos lecturas
+      if [[ -n $(job_agent_status "$id") ]]; then continue; fi
       notify error "$id" "la terminal $term terminó ($state) sin relay finish"
       printf 'failed\n' >"$jd/status"
       return 0
@@ -308,7 +343,7 @@ cmd_list() {
     log_info "no hay jobs en curso ni pendientes"
     return 0
   fi
-  { printf 'ESTADO\tJOB\tTIPO\tTICKET\tREPO\tAGENTE\n'; printf '%s\n' "$rows"; } | print_table
+  { printf 'ESTADO\tJOB\tTIPO\tTICKET\tRAMA\tAGENTE\n'; printf '%s\n' "$rows"; } | print_table
 }
 
 cmd_cancel() {

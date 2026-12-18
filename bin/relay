@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# relay — coordina tickets entre la Mac, el server remoto y los agentes.
+# Ver docs/design.md.
+set -Eeuo pipefail
+
+_relay_resolve_home() {
+  local src=${BASH_SOURCE[0]} dir
+  while [[ -L $src ]]; do
+    dir=$(cd -P "$(dirname "$src")" && pwd)
+    src=$(readlink "$src")
+    if [[ $src != /* ]]; then src=$dir/$src; fi
+  done
+  cd -P "$(dirname "$src")/.." && pwd
+}
+
+RELAY_HOME=${RELAY_HOME:-$(_relay_resolve_home)}
+export RELAY_HOME
+
+# shellcheck source=lib/common.sh
+source "$RELAY_HOME/lib/common.sh"
+# shellcheck source=lib/config.sh
+source "$RELAY_HOME/lib/config.sh"
+# shellcheck source=lib/workspace.sh
+source "$RELAY_HOME/lib/workspace.sh"
+# shellcheck source=lib/git.sh
+source "$RELAY_HOME/lib/git.sh"
+# shellcheck source=lib/gh.sh
+source "$RELAY_HOME/lib/gh.sh"
+
+relay_usage() {
+  cat <<'EOF'
+relay — tickets entre tu máquina, el server remoto y los agentes
+
+Uso: relay <comando> [opciones]   (relay <comando> -h para el detalle)
+
+Workspace
+  setup                       configura el workspace actual (<x>-docs/.relay/)
+  init <TICKET> [repo…]       rama en docs + tickets/<TICKET>/spec.md (+ ramas en repos)
+  branch <TICKET> <repo…>     crea la rama del ticket en repos adicionales
+  sync                        fetch, actualiza la base, limpia worktrees, lista ramas activas
+  status                      estado de repos y tickets del workspace
+
+Opciones globales
+  -h, --help                  esta ayuda
+  -V, --version               versión
+EOF
+}
+
+main() {
+  local cmd=${1:-help}
+  case $cmd in
+    -h | --help | help)
+      relay_usage
+      return 0
+      ;;
+    -V | --version | version)
+      printf 'relay %s\n' "$RELAY_VERSION"
+      return 0
+      ;;
+  esac
+  shift
+  [[ $cmd =~ ^[a-z][a-z-]*$ ]] || die "comando inválido: '$cmd'"
+  local file="$RELAY_HOME/lib/cmd/$cmd.sh"
+  [[ -f $file ]] || die "comando desconocido: '$cmd' (ver: relay help)"
+  export RELAY_CMD=$cmd
+  # shellcheck source=/dev/null
+  source "$file"
+  "cmd_${cmd//-/_}" "$@"
+}
+
+main "$@"

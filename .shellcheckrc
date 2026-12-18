@@ -1,0 +1,4 @@
+# Los scripts se analizan desde la raíz del repo: `shellcheck -x bin/* install.sh lib/*.sh lib/cmd/*.sh`
+source-path=SCRIPTDIR
+source-path=SCRIPTDIR/..
+external-sources=true

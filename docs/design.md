@@ -1,0 +1,581 @@
+# relay — Documento de diseño
+
+> Estado: v0.3 · 2026-12-18 · F0 (spike) y F1 (núcleo local) completadas — ver §18 y §19
+> Alcance: spec de implementación. Lo que acá no está definido no se implementa sin actualizar este documento.
+
+## 1. Objetivo
+
+`relay` coordina el ciclo de vida de un ticket entre la **Mac** (trabajo interactivo), el **server Ubuntu `iris`** (ejecución delegada, cola, review loop) y los agentes **Claude Code** y **Codex CLI**. Se apoya en **herdr-app + herdr-core (`hc`)**, Bash, `flock`, Git, `git worktree`, `gh` y un bot de Telegram en el nodo remoto.
+
+### Principios
+
+1. **Git es el bus de datos.** Todo el contexto compartido entre máquinas y agentes vive versionado en el repo `*-docs` del workspace. El estado runtime local es descartable y reconstruible.
+2. **Scripts para lo determinista, skills para el criterio.** Ningún script decide sobre código o negocio; ninguna skill hace plomería de git/locks.
+3. **`hc` es la única interfaz con terminales y agentes.** Todas las llamadas pasan por `lib/hc.sh` (herdr-core es 0.1.x y su CLI cambia). `herdr-app` solo se usa para crear el *space* visible, desde la Mac.
+4. **`hc` es también el transporte Mac → iris.** Se usa `hc exec --on iris`, `hc run --on iris` y direcciones `iris/tN` (conexión persistente, ~20 ms). `ssh` directo solo como fallback.
+5. **Nunca adivinar.** Ante ambigüedad de negocio el agente pregunta; si nadie responde, estaciona el ticket y libera recursos.
+6. **Agnóstico al agente.** El core no conoce a ningún agente por nombre: todo lo específico vive en un adaptador (`agents/<nombre>.sh`, §8.0). Cada persona elige su agente por máquina o por comando; reviewer y fixer también son configurables. v1: `claude` y `codex`.
+7. **Fallar ruidoso y reversible.** Ante un estado inesperado: abortar sin tocar nada, notificar, y dejar backups antes de operaciones destructivas.
+
+## 2. Decisiones cerradas
+
+| # | Decisión |
+|---|---|
+| D1 | Agentes **interactivos** en terminales de `hc`, visibles en herdr-app (space por proyecto). |
+| D2 | Canal móvil: **bot de Telegram** en iris, **solo para el nodo remoto**. Los agentes de la Mac se atienden en la ventana local (herdr-app ya avisa con sonido + toast). |
+| D3 | `.env` y config de la app son **por máquina**. Relay solo invoca los scripts de arranque/parada del workspace. |
+| D4 | Reviewer en dos modos: **self** (agente adversario, rondas por comentarios) y **other** (team member humano, detectado por polling). |
+| D5 | **Merge automático** al aprobar. Pedir PR = conformidad funcional del humano. |
+| D6 | Tras la última ronda: `[BLOCKER]` o `[MAJOR]` pendiente → **frena** (`relay:need-input`) y notifica. Solo `[MINOR]` → tickets de seguimiento + merge. |
+| D7 | Modo other: **polling** con timer de systemd (5 min). |
+| D8 | Repo del framework: `~/Documents/Workspace/relay`. |
+| D9 | Agentes con permisos salteados **en ambos nodos** (`--dangerously-skip-permissions` / `--dangerously-bypass-approvals-and-sandbox`). Riesgo aceptado. |
+| D10 | Los proyectos existentes se normalizan aparte; relay no se adapta a convenciones legacy. |
+| D11 | **Agnóstico al modelo/agente** vía adaptadores. v1 soporta Claude Code y Codex CLI; otros se agregan con un adaptador nuevo sin tocar el core. |
+
+## 3. Topología
+
+```
+┌──────────────────── Mac ────────────────────┐            ┌──────────────── iris (Ubuntu 26.04 · 15 GB · 4 cores) ─────────┐
+│ herdr-app (ventana)                         │            │ herdr-core (hc) — sin ventana, linger activo                    │
+│  ├─ spaces locales                          │   hc line  │  terminales de jobs, etiquetadas herdr.space=<space remoto>     │
+│  └─ space "relay-<proyecto>" @iris  ◀───────┼────────────┼─▶ relay-worker (cola + flock + worktrees)                     │
+│ herdr-core local (agentes de la Mac)        │ (Tailscale)│ relay-bot (Telegram ↔ hc events)  · systemd --user            │
+│ relay (CLI)                                 │            │ relay-poll.timer (modo other / red de seguridad)              │
+└──────────────────────┬──────────────────────┘            └──────────────────────────┬─────────────────────────────────────┘
+                       └──────────────── GitHub (repos + PRs) ─────────────────────────┘
+                                         Jira / Linear (MCP del DEFAULT_TRACKER_AGENT de cada nodo)
+                                         Telegram ◀──▶ celular
+```
+
+- La Mac ya tiene `iris` como máquina de hc (`hc machine ls` → `connected`).
+- iris **no** necesita llegar a la Mac.
+- Los jobs en iris son independientes de la conexión: si la Mac o la red se caen (se observó un corte SSH de ~24 min durante F0), siguen corriendo y se ven al reconectar.
+
+## 4. Convenciones de workspace
+
+```
+<WORKSPACES_ROOT>/<proyecto>/               ← "workspace"
+├── <x>-docs/                               ← repo de docs (glob *-docs)
+│   ├── .relay/project.conf                 ← marca el workspace como gestionado por relay
+│   ├── .relay/team.conf
+│   ├── tickets/<TICKET>/{spec.md,handover.md,question.md,answer.md}
+│   └── ui-prototypes/<TICKET>/prototype.html
+├── <x>-api/ , <x>-web/ , <x>-infra/ …      ← repos de código
+└── .worktrees/                             ← solo en iris (§9)
+```
+
+- **Raíz del workspace**: el primer ancestro del cwd que contiene `*-docs/.relay/project.conf`.
+- **Identidad entre máquinas**: el nombre de la carpeta (`acme`); la ruta se resuelve con `WORKSPACES_ROOT` de cada máquina.
+- **Repo por alias**: `relay dispatch ACME-12 api` acepta el alias (`api` → `acme-api`) o el nombre completo.
+- **Ramas**: `<tipo>/<TICKET>`, `tipo ∈ BRANCH_TYPES` (default `feat fix`). Misma rama en docs y en cada repo tocado.
+
+## 5. Estructura del repo `relay`
+
+```
+relay/
+├── bin/
+│   ├── relay            # CLI principal (dispatcher de subcomandos)
+│   ├── relay-worker     # cola, flock, worktrees, jobs, review loop (iris)
+│   ├── relay-ask        # pregunta "de texto libre" (obligatoria en Codex)
+│   └── relay-bot        # bot de Telegram (iris)
+├── lib/
+│   ├── common.sh        # logging, errores, require_cmd, versión de bash
+│   ├── config.sh        # machine/project/team conf
+│   ├── workspace.sh     # descubrimiento de workspace, repos, alias
+│   ├── git.sh           # ramas, WIP checkpoint/restore, worktrees
+│   ├── hc.sh            # ÚNICO punto de contacto con hc / herdr-app
+│   ├── agents.sh        # carga y valida adaptadores; API común (start/resume/session/trust/answer)
+│   ├── gh.sh            # PRs, labels, comentarios, merge
+│   ├── queue.sh         # jobs, slots, flock
+│   ├── notify.sh        # Telegram (remoto) + log
+│   ├── telegram.sh      # API de Telegram (curl + jq)
+│   └── review.sh        # parseo de hallazgos, veredicto
+├── agents/              # adaptadores: claude.sh, codex.sh (§8.0)
+├── skills/              # relay-protocol, relay-spec, relay-handover, adversarial-review,
+│                        # pr-resolve-comments, followup-tickets
+├── templates/
+│   ├── spec.md · handover.md · question.md · answer.md · review-comment.md
+│   ├── project.conf · team.conf · machine.conf
+│   └── prompts/{implement,resume,review,fix,followup,park}.md
+├── systemd/             # relay-bot.service, relay-poll.{service,timer}
+├── tests/               # bats-core; hc/gh/git remoto mockeados por PATH
+├── install.sh
+└── docs/design.md
+```
+
+### Dependencias
+
+| | Mac | iris |
+|---|---|---|
+| bash ≥ 5 | `brew install bash` (el sistema trae 3.2) | 5.3 ✔ |
+| git, gh, jq, curl | ✔ | ✔ (`gh` logueado) |
+| herdr-app | 0.1.21 ✔ | no se usa |
+| herdr-core `hc` | 0.1.23 ✔ | 0.1.23 ✔ (linger ✔) |
+| flock | no se usa | ✔ |
+| claude / codex | ✔ | 2.1.341 / 0.174.0 ✔ |
+| `timeout` (coreutils) | no hay en macOS: no usarlo; usar `--timeout` de hc | ✔ |
+
+Scripts con `#!/usr/bin/env bash`; abortan si `BASH_VERSINFO[0] < 5`.
+
+## 6. Configuración
+
+Formato `KEY=VALUE`. Se **parsean** (no `source`): solo líneas `^[A-Z][A-Za-z0-9_]*=` (sufijos en minúscula permitidos, p. ej. `AGENT_EXTRA_ARGS_claude`); los valores no se evalúan (`$(…)`, `` `…` `` y `$VAR` quedan literales). Valor entre comillas dobles, simples o sin comillas; ` #comentario` final se ignora. Líneas inválidas → aviso y se ignoran.
+
+### 6.1 Máquina — `~/.config/relay/machine.conf` (no versionado, `chmod 600`)
+
+```bash
+NODE=local                     # local | remote
+WORKSPACES_ROOT=~/Documents/Workspace
+REMOTE_MACHINE=iris            # nombre en `hc machine ls` (solo en local)
+MAX_WORKERS=2                  # iris: 15 GB / 4 cores
+VALIDATION_LEVEL=standard      # minimal | standard | full
+ASK_TIMEOUT=900                # segundos esperando respuesta en caliente
+AGENT_IDLE_TIMEOUT=1800        # idle sin `relay finish` → alerta
+DEFAULT_AGENT=claude           # cualquier adaptador instalado (claude | codex)
+DEFAULT_REVIEWER_AGENT=codex
+DEFAULT_FIXER_AGENT=claude
+DEFAULT_TRACKER_AGENT=claude   # agente con el MCP del tracker configurado en este nodo
+AGENT_EXTRA_ARGS_claude=""     # flags extra por agente (modelo, etc.); el adaptador pone los obligatorios
+AGENT_EXTRA_ARGS_codex=""
+TELEGRAM_BOT_TOKEN=…           # solo remoto
+TELEGRAM_CHAT_ID=…             # solo remoto; único chat aceptado
+POLL_INTERVAL=300
+```
+
+### 6.2 Proyecto — `<x>-docs/.relay/project.conf` (versionado)
+
+```bash
+PROJECT=acme
+REPOS="acme-api:api acme-web:web acme-infra:infra"   # repo:alias
+BASE_BRANCH=main
+BRANCH_TYPES="feat fix"
+START_CMD="./start.sh"           # relativo a la raíz del workspace
+START_MODE=foreground            # foreground (corre en terminal hc, se detiene con interrupt) | daemon (usa STOP_CMD)
+STOP_CMD=""
+TRACKER=jira                     # jira | linear | none
+TRACKER_PROJECT=ACME
+TRACKER_URL_TEMPLATE="https://acme.atlassian.net/browse/{TICKET}"   # link en spec.md
+TRACKER_DONE_STATUS="Done"       # vacío = no transicionar
+ALLOWED_AGENTS="claude codex"    # agentes admitidos en el proyecto (vacío = todos los instalados)
+REVIEW_MODE=self                 # self | other
+MAX_REVIEW_ROUNDS=2
+MERGE_METHOD=squash              # squash | merge | rebase
+VALIDATE_MINIMAL="npm run lint"
+VALIDATE_STANDARD="npm run lint && npm test"
+VALIDATE_FULL="npm run lint && npm test && npm run e2e"
+```
+
+### 6.3 Equipo — `<x>-docs/.relay/team.conf` (versionado)
+
+```bash
+# alias=github_handle
+juan=juanperez-gh
+ana=ana-dev
+```
+
+### 6.4 Precedencia
+flag CLI > `RELAY_*` env > project.conf > machine.conf > default.
+
+## 7. Estado runtime (por máquina, no versionado)
+
+```
+~/.local/state/relay/
+├── queue/{pending,running,done}/…job
+├── locks/slot-<n>.lock
+├── jobs/<jobid>/{status,terminal,session_id,ask.json,answer.json,log}
+├── spaces/<proyecto>            # id del space de herdr-app (solo en iris, lo escribe la Mac)
+├── bot/{offset,msgmap.json}
+└── logs/relay.log
+```
+
+**`.job`** (KEY=VALUE): `JOB_ID, TYPE, WORKSPACE, TICKET, REPO, AGENT, ROUND, PR, RESUME_SESSION, CREATED_AT, ORIGIN (cli|bot|poll)`.
+
+**Labels hc** de toda terminal de relay: `relay=1`, `relay.ticket`, `relay.job`, `relay.role` (`implement|resume|review|fix|followup|app`), `relay.workspace`, y `herdr.space=<id>` si el space existe. Permiten `hc events --label relay=1` y `hc ls` filtrado.
+
+**Estado del ticket** (derivado, nunca duplicado):
+
+| Estado | Se deriva de |
+|---|---|
+| `draft` | existe `spec.md`, no hay rama de código |
+| `ready` | rama de código existe, sin job ni PR |
+| `queued` / `running` | job en `queue/pending` o `running` |
+| `waiting-answer` | `jobs/<id>/ask.json` sin `answer.json`, o terminal `blocked` con `kind=question` |
+| `parked` | `question.md` sin `answer.md` posterior |
+| `implemented` | job `implement` cerró con `finish ok` |
+| `in-review` | PR con label `relay:reviewing` o `relay:waiting-review` |
+| `need-input` | PR con label `relay:need-input` |
+| `merged` | PR mergeado |
+
+## 8. Cola, slots y ejecución de jobs (iris)
+
+### 8.0 Adaptadores de agente
+
+El core habla con los agentes solo a través de esta interfaz. Cada adaptador es `agents/<nombre>.sh` (Bash, cargado por `lib/agents.sh`):
+
+```bash
+# --- datos ---
+AGENT_NAME=claude
+AGENT_BIN=claude                         # para `relay doctor`
+AGENT_HC_APP=claude-code                 # valor de status.app que reporta hc
+AGENT_SESSION_MODE=preassign             # preassign | discover
+AGENT_QUESTION_MODE=native               # native | relay-ask
+AGENT_SKILLS_DIR=~/.claude/skills
+AGENT_INSTRUCTIONS_ALIAS=CLAUDE.md       # vacío si lee AGENTS.md directo
+
+# --- comportamiento ---
+agent_start_argv  <session_id> <prompt>  # imprime argv (NUL-separado) para `hc run`
+agent_resume_argv <session_id> <prompt>
+agent_discover_session <cwd> <since_epoch>   # solo si SESSION_MODE=discover
+agent_startup_dialog <status_json> <screen>  # imprime las keys a enviar, o nada (§8.4)
+agent_answer_native <t> <ask_json> <texto>   # solo si QUESTION_MODE=native
+agent_preflight                              # install/doctor: pre-trust, settings
+```
+
+| | `claude` | `codex` |
+|---|---|---|
+| start | `claude --dangerously-skip-permissions --session-id <id> <extra> "<prompt>"` | `codex --no-daemon --dangerously-bypass-approvals-and-sandbox <extra> "<prompt>"` |
+| resume | `claude … --resume <id> "<prompt>"` | `codex … resume <id> "<prompt>"` (V10) |
+| sesión | preassign | discover (`~/.codex/sessions/**/rollout-*-<uuid>.jsonl` con `cwd` = worktree) |
+| preguntas | native (`AskUserQuestion`) + relay-ask | relay-ask |
+| diálogos | trust (hc lo detecta), bypass y promos | trust (match de pantalla) |
+
+Reglas:
+- El core **nunca** compara contra nombres de agente; solo lee los datos del adaptador.
+- Agregar un agente = un archivo en `agents/` + sus tests con un `hc` mockeado. Si el agente no reporta estado a hc, el adaptador lo declara (`AGENT_HC_STATUS=none`) y la supervisión cae a `relay finish` + `relay-ask` + timeout de inactividad.
+- La elección se resuelve: flag `--agent` > `DEFAULT_*_AGENT` de la máquina, y se valida contra `ALLOWED_AGENTS` del proyecto.
+
+### 8.1 Encolar
+`relay-worker enqueue <type> k=v…` escribe el `.job` (tmp + `mv` atómico) y lanza `relay-worker drain` desacoplado (`setsid`). Desde la Mac: `hc exec --on iris relay-worker enqueue …`.
+
+### 8.2 Drain
+```
+for n in 1..MAX_WORKERS:  flock -n locks/slot-n.lock relay-worker run-slot n &
+```
+`run-slot` toma el job más viejo (`mv` atómico a `running/`), lo ejecuta y repite hasta vaciar `pending/`. Un ticket nunca tiene dos jobs en `running/`. Disparadores: `enqueue`, fin de job, `relay-poll.timer`.
+
+### 8.3 Lanzamiento del agente
+
+```
+1. prepare_worktree (§9)
+2. session_id = uuidgen si `AGENT_SESSION_MODE=preassign`; si es `discover`, se obtiene tras el arranque (§8.5)
+3. hc run --bg --no-parent --name <nombre> --cwd <worktree>
+         --label relay=1 --label relay.ticket=<T> --label relay.job=<id> --label relay.role=<type>
+         [--label herdr.space=<id>]           ← si existe spaces/<proyecto>
+         -- <AGENT_CMD> [--session-id <uuid> | --resume <id>] "<prompt>"
+4. auto_trust (§8.4)
+5. loop de supervisión (§8.6)
+```
+
+- La tarea va **en el argumento inicial** (verificado: sobrevive a los diálogos de arranque). No se usa `hc send` para el primer mensaje.
+- `--no-parent`: el worker no es padre del agente; si el worker muere, el agente sigue.
+- Nombre: `<ticket-lower>[-rev|-fix]` (regex hc: `[a-z0-9_-]{1,32}`).
+- Variables de entorno para el agente: el prompt incluye `RELAY_TICKET`, `RELAY_JOB_ID`, `RELAY_NODE`; los scripts que el agente llama (`relay finish`, `relay-ask`) también los infieren de la rama/worktree si falta el entorno.
+
+### 8.4 Diálogos de arranque (auto-trust)
+
+Datos de los adaptadores v1 (`agent_startup_dialog`), observados en F0 en una carpeta nueva:
+
+| Diálogo | Agente | Estado en hc | Frecuencia | Manejo |
+|---|---|---|---|---|
+| "Trust this folder" | Claude | `blocked`, `kind=permission`, `msg="trust this folder"` | por carpeta | `hc keys <t> down enter` |
+| "Bypass Permissions mode" | Claude | `null` (no detectado) | una vez por máquina | se pre-acepta en `install.sh` (`skipDangerousModePermissionPrompt`) |
+| Promos (p. ej. fullscreen renderer) | Claude | `blocked`, `msg="dialog open"` | una vez | se descarta con `down enter`; se registra en log |
+| "Trust this folder?" | Codex | `null` (no detectado) | por carpeta | match de pantalla `Trust this folder` → `hc keys <t> enter` |
+
+`auto_trust` corre los primeros 60 s: lee estado y pantalla cada 2 s (`hc read <t> --lines 0`) y responde **solo** a los diálogos de esta tabla. Ante cualquier otro `blocked` sin `kind=question` → notifica y no toca nada. Mitigación de fondo: `install.sh` pre-confía `<WORKSPACES_ROOT>` en la config de cada agente (V9).
+
+### 8.5 Session IDs (implementación de los adaptadores v1)
+- **Claude**: relay lo asigna con `--session-id <uuid>` (verificado). Resume: `claude --resume <uuid> "<prompt>"` (verificado: conserva el contexto).
+- **Codex**: se descubre después del arranque: el `rollout-*.jsonl` más nuevo de `~/.codex/sessions/YYYY/MM/DD/` cuyo `session_meta.cwd` = worktree; el UUID es el sufijo del archivo. Resume: `codex resume <id> "<prompt>"` (V10).
+- Se guarda en `jobs/<id>/session_id` y se copia a `handover.md` (frontmatter) para que el otro nodo pueda retomar si comparte el historial (no lo comparte: entre nodos se retoma por `handover.md`).
+
+### 8.6 Supervisión
+
+El worker hace `hc wait <t> --timeout 300` en un loop (una espera por iteración) y después evalúa:
+
+| Condición | Acción |
+|---|---|
+| `jobs/<id>/status` ∈ `finished/parked/failed` (escrito por `relay finish`) | post-proceso; cerrar agente (`/exit`, luego `hc kill` + `hc rm`) |
+| estado `blocked` + `kind=question` | **pregunta** (§10.4) |
+| estado `done` + `ask.json` pendiente | **pregunta** de Codex / texto libre (§10.4) |
+| estado `done` sin `relay finish` ni ask, durante `AGENT_IDLE_TIMEOUT` | notificar "terminó turno sin `relay finish`"; no mata |
+| estado `error` o terminal `finished` sin `relay finish` | `failed`; notificar con las últimas 30 líneas |
+| otro `blocked` | notificar; no tocar |
+
+`relay finish` lo llama **el agente**; es la única señal de "tarea terminada". El `done` de hc solo significa "terminó un turno".
+
+### 8.7 Visibilidad en herdr-app
+
+- El space se crea **desde la Mac** (herdr-app vive ahí): `herdr-app do space.new --machine iris --name relay-<proyecto> --folder <ws> --focus false`. El id resultante se guarda en iris (`spaces/<proyecto>`) con `hc file write --on iris`.
+- Lo hacen `relay view [proyecto]` y, automáticamente, `relay dispatch` / `relay pr` si falta.
+- Jobs lanzados sin space (p. ej. `/dispatch` desde Telegram con la Mac apagada) corren ocultos. `relay view` les pone el label después (`hc label iris/<t> herdr.space=<id>`, V11) y aparecen como tabs.
+- Verificado (V1): terminales lanzadas desde iris o desde la Mac con `herdr.space` aparecen **en vivo** como tabs nuevas del space.
+
+## 9. Worktrees (iris)
+
+```
+<WORKSPACES_ROOT>/<proyecto>/<repo>/                    ← clon principal, siempre en BASE_BRANCH
+<WORKSPACES_ROOT>/<proyecto>/.worktrees/<repo>/<TICKET> ← worktree por ticket (código y docs)
+```
+
+- `prepare_worktree`: `git fetch`; crea con `git worktree add` o actualiza con `pull --ff-only`.
+- Docs también usa worktree (`.worktrees/<x>-docs/<T>`) para no pelear por el checkout con varios workers.
+- Limpieza: al mergear, y en `relay sync`: `worktree prune` y se borra un worktree de `.worktrees/<repo>/` solo si su árbol está limpio **y** (el PR de su rama figura MERGED en gh, **o** la rama remota fue borrada y su punta está contenida en `origin/<base>`). Con squash-merge sin gh no hay forma segura de saberlo: se conserva.
+- En la Mac no hay worktrees (fuera de alcance v1).
+
+## 10. Comandos
+
+Todos aceptan `-h`. Salida humana a stderr (`✔ ✖ ⚠ →`), datos a stdout. Código ≠ 0 ante cualquier fallo.
+
+### 10.0 `relay setup [--docs <dir>] [--force]` — Local
+En la raíz de un workspace: detecta el único `*-docs` y los repos git hermanos (alias = nombre sin el prefijo `<x>-`) y genera `.relay/project.conf` y `team.conf` para revisar. No commitea. No pisa sin `--force`.
+
+### 10.1 `relay init <TICKET> [repo…] [--type feat|fix]` — Local
+Valida todo antes de modificar nada (repos limpios, fetch, el ticket no tiene rama en ningún repo, `tickets/<T>` no existe en la base) → base actualizada por ff → rama `<tipo>/<T>` en docs → `tickets/<T>/spec.md` desde plantilla (override por proyecto en `<x>-docs/.relay/templates/`) y commit `docs(<T>): spec inicial` → misma rama en los repos indicados. No pushea. Sugiere completar la spec con la skill `relay-spec`.
+
+`relay branch <T> <repo…>` crea la rama del ticket en repos adicionales.
+
+### 10.2 `relay sync` — Local y remoto
+Por repo: `fetch --all --prune`; si está en `BASE_BRANCH` y limpio → `merge --ff-only`; `worktree prune` + limpieza de worktrees mergeados; listado de ramas `feat/*|fix/*` con ahead/behind, PR y labels.
+
+### 10.3 `relay dispatch <TICKET> <repo> [agent]` — Mac → iris
+1. Ramas del ticket existen; sin cambios sin commitear (si hay → sugerir `switch-remote`).
+2. `git push` de docs y repo.
+3. Asegura el space (§8.7).
+4. `hc exec --on iris relay-worker enqueue implement …`.
+5. Muestra job id y la tab donde verlo.
+
+### 10.4 Preguntas del agente
+
+Dos canales, misma resolución:
+
+| Canal | Quién lo usa | Cómo se detecta |
+|---|---|---|
+| Pregunta nativa del agente | adaptadores con `AGENT_QUESTION_MODE=native` (v1: Claude, `AskUserQuestion`) | hc: `blocked`, `kind=question`, `msg="answer: <pregunta> (<op1> · <op2>)"` |
+| `relay-ask "<pregunta>"` | todos los agentes; obligatorio si `AGENT_QUESTION_MODE=relay-ask` (v1: Codex) | escribe `jobs/<id>/ask.json` y **retorna en el acto** con: "Pregunta registrada. Terminá tu turno sin hacer nada más y esperá la respuesta." → el turno termina en `done` |
+
+`relay-ask` **no bloquea**: así se evitan los timeouts de las tools de shell de los agentes (V5 resuelto por diseño).
+
+Al detectar una pregunta, el worker:
+1. Registra la pregunta (texto + opciones si las hay) en `ask.json`.
+2. Notifica: Telegram (si remoto) con las opciones como botones y `force_reply` para texto libre. En la Mac, herdr-app ya hace sonido + toast.
+3. Espera `answer.json` hasta `ASK_TIMEOUT`.
+4. **Respuesta** → entrega en caliente (§10.5).
+   **Respuesta directa en la ventana**: el humano puede escribir en la tab del agente (es la terminal real). El worker lo detecta cuando el estado pasa a `working` (o `turn` avanza) sin `answer.json`: marca la pregunta como resuelta (`answered_via=window`), cancela el timeout y edita el mensaje de Telegram ("respondida desde la ventana"). Un reply de Telegram que llegue después se rechaza con aviso, nunca se inyecta a un agente que ya siguió.
+5. **Timeout** → si está en el diálogo de `AskUserQuestion`: `hc keys <t> esc`. Luego `hc send <t> "<prompt park>"`: el agente escribe `tickets/<T>/question.md`, commitea el WIP y llama `relay finish parked`. El worker pushea docs y código, cierra el agente, guarda `session_id` y libera el slot.
+
+### 10.5 `relay reply <TICKET> "<respuesta>"` — Local, remoto o Telegram
+- **En caliente** (hay `ask.json` sin `answer.json`):
+  - Pregunta nativa: el adaptador implementa `agent_answer_native` (Claude: si la respuesta coincide con una opción → `hc keys <t>` hasta esa opción + `enter`. Si no → navegar a "Type something else" (última opción) y `hc send --force <t> "<texto>"`, verificado).
+  - `relay-ask`: `hc send <t> "Respuesta del humano: <texto>"` (común a todos).
+  - Desde la Mac apunta a `iris/<t>` directamente.
+- **En frío** (`parked`): escribe `tickets/<T>/answer.md`, commit + push de docs y encola `resume` con `RESUME_SESSION=<session_id>`: `--resume` retoma con todo el contexto original (verificado en Claude). Si la sesión no existe → sesión nueva con spec + handover + question + answer.
+
+### 10.6 `relay finish ok|parked|failed ["resumen"]` — lo llama el agente
+1. `ok`: valida según `VALIDATION_LEVEL`; si falla → error al agente (sale ≠ 0) para que corrija.
+2. Commit de restos (`chore(relay): pending changes`), push de código y docs.
+3. Escribe `jobs/<id>/status`.
+Tras `implement ok`: notificación "listo para probar". **No** abre PR.
+
+### 10.7 `relay switch-remote ["nota"]` — Mac
+1. Ubica el agente local del ticket (`hc ls` local, label `relay.ticket` o rama actual).
+2. `hc send --wait <t> "Usá la skill relay-handover. Nota: <nota>"` → escribe `handover.md` con `owner: remote`.
+3. Detiene la app local (`START_MODE=foreground` → `hc interrupt app-<proyecto>`; `daemon` → `STOP_CMD`).
+4. Checkpoint WIP (§11) + push de docs.
+5. `hc exec --on iris relay-worker enqueue resume ticket=… restore=1` → restaura el WIP y abre el agente con el prompt `resume`.
+6. Cierra el agente local.
+
+### 10.8 `relay switch-local ["nota"]` — Mac
+1. `hc send --wait iris/<t> "Usá la skill relay-handover. Nota: <nota>"` (`owner: local`).
+2. `hc exec --on iris relay-worker checkpoint <T>` → detiene la app remota, checkpoint WIP + push, cierra el agente, libera el slot.
+3. Local: restore WIP (§11), levanta la app (`hc run --bg --name app-<proyecto> -- <START_CMD>`) y abre `relay resume` en una tab nueva del space local.
+
+### 10.9 `relay pack-context ["nota"]` — interno
+Junta insumos objetivos para la skill `relay-handover`: `git status`, `diff --stat` contra la base, últimos commits, preguntas abiertas, nota del humano. Escribe solo el frontmatter (`owner`, `updated_at`, `branch`, `base_sha`, `session_id`). La redacción la hace el agente.
+
+### 10.10 `relay resume [--agent <nombre>] [TICKET]` — Local o remoto
+Ticket inferido por la rama si no se pasa. Abre el agente con el prompt `resume` (spec, handover, answer; seguir desde *Immediate Next Steps*). Si `handover.owner` ≠ este nodo → advierte y pide `--force`.
+
+### 10.11 `relay pr <TICKET> <repo> [--reviewer <alias>|--self]` — Local
+Sin cambios sin commitear ni `relay-wip/<T>` en origin → push → `gh pr create` (título `<T>: <título de spec>`, body = spec + links; labels `relay`, `relay:reviewing`) → self: `enqueue review round=1`; other: `gh pr edit --add-reviewer <handle>`, label `relay:waiting-review`.
+
+### 10.12 `relay review <TICKET> continue|merge|takeover`
+Resuelve un PR en `relay:need-input` (§13.4). También desde botones de Telegram.
+
+### 10.13 `relay view [proyecto]` — Mac
+Crea o recupera el space `relay-<proyecto>` @iris y etiqueta los jobs vivos que estén ocultos.
+
+### 10.14 `relay status [--remote|--all]`
+F1 (hecho): repos (rama, árbol, distancia a la base) y tickets derivados de ramas locales/origin + archivos de docs + PRs de gh (`--fetch`, `--no-gh`). F2+ suma cola remota y terminales. Tabla final: ticket · repo · estado (§7) · nodo · terminal · PR · antigüedad. Fuente: `hc ls` (local + `iris/`), cola remota y `gh pr list --label relay`. Más las últimas 20 líneas de `relay.log` de iris.
+
+## 11. Checkpoint WIP y restore
+
+**Checkpoint** (origen):
+```
+git push origin <tipo>/<T>
+git add -A && git commit -m "relay-wip(<T>): <ts>" --no-verify
+git push -f origin HEAD:refs/heads/relay-wip/<T>
+git reset --soft HEAD~1 && git reset
+git stash push -u -m "relay-switch <T> <ts>"      # backup; deja el árbol limpio
+```
+
+**Restore** (destino):
+```
+git fetch origin
+git checkout -B <tipo>/<T> origin/relay-wip/<T>
+git reset origin/<tipo>/<T>                       # rama = commits reales; WIP sin stagear
+git push origin --delete relay-wip/<T>
+```
+
+No se preserva staged vs unstaged; los ignorados no viajan (D3). Si el destino tiene cambios sin commitear en esa rama → abortar. `handover.md` lleva `owner: local|remote` para evitar trabajo divergente.
+
+## 12. Prompts (`templates/prompts/`)
+
+Todos empiezan con "Usá la skill `relay-protocol`" e incluyen `RELAY_TICKET`, `RELAY_JOB_ID`, `RELAY_NODE` y rutas absolutas a docs.
+
+| Prompt | Instrucción principal |
+|---|---|
+| `implement` | Leer spec (+ handover/answer), implementar, commits atómicos, `relay finish ok`. |
+| `resume` | Leer spec, handover, question/answer; seguir desde *Immediate Next Steps*. |
+| `review` | Skill `adversarial-review` sobre PR #N, ronda R de MAX. |
+| `fix` | Skill `pr-resolve-comments` sobre el último review del PR #N. |
+| `followup` | Skill `followup-tickets` con los pendientes del PR #N. |
+| `park` | Nadie respondió: escribir `question.md`, commit WIP, `relay finish parked`. |
+
+## 13. Review loop post-PR
+
+### 13.1 Formato de hallazgos (modo self)
+Un comentario por ronda:
+```markdown
+<!-- relay-review round=1 verdict=CHANGES -->
+## relay review · ronda 1/2
+- [MAJOR] R1-1 `src/orders/service.ts:88` — no valida stock negativo (spec §3.2). **Fix sugerido:** …
+- [MINOR] R1-2 `src/orders/dto.ts:12` — nombre inconsistente con la spec.
+```
+Veredicto: `LGTM` · `CHANGES` · `BLOCKER`. `lib/review.sh` parsea el marcador y los tags: **el script decide el flujo, el agente solo emite hallazgos.** El fixer responde con `<!-- relay-fix round=N -->`: por ID, `Fixed (sha)` o `Won't fix: <razón>`.
+
+### 13.2 Algoritmo (modo self)
+`MAX_REVIEW_ROUNDS` = cantidad de reviews; fixes = `MAX-1`.
+```
+for R in 1..MAX:
+    review(R); v = veredicto(R)
+    if v == LGTM:    merge(); exit
+    if v == BLOCKER: need_input("blocker"); exit
+    if R == MAX:
+        if pendientes ∋ MAJOR: need_input("major pendiente"); exit
+        else:                  followup(pendientes); merge(); exit
+    fix(R)
+```
+Cada `review`/`fix` es un job de la cola. El reviewer valida con `VALIDATION_LEVEL` y puede levantar la app.
+
+### 13.3 Modo other (`relay-poll.timer`)
+Cada `POLL_INTERVAL`, PRs con `relay:waiting-review`: `CHANGES_REQUESTED` más nuevo que el último fix → `fix` + re-pedir review; `APPROVED` → `merge()`; más de `MAX_REVIEW_ROUNDS` ciclos → `need_input("rondas agotadas")`.
+
+### 13.4 `need_input(motivo)`
+Label `relay:need-input`, comentario con el motivo, Telegram con botones:
+
+| Botón | Acción |
+|---|---|
+| **Otra ronda** | `relay review <T> continue` → un fix + un review extra |
+| **Mergear + tickets** | `relay review <T> merge` → `followup` + `merge()` |
+| **Lo tomo yo** | `relay review <T> takeover` → libera slot, label `relay:manual` |
+
+### 13.5 `merge()`
+1. Con checks requeridos → `gh pr merge --auto --<MERGE_METHOD> --delete-branch`; sin ellos → merge directo.
+2. Cuando todos los PRs de código del ticket están mergeados → merge de la rama de docs a `main`.
+3. `TRACKER_DONE_STATUS` → transición del ticket (job corto de `DEFAULT_TRACKER_AGENT`).
+4. Limpieza de worktrees y terminales; notificación.
+
+### 13.6 `followup(pendientes)`
+Skill `followup-tickets`, ejecutada por `DEFAULT_TRACKER_AGENT` (el que tenga el MCP del tracker; `relay doctor` lo verifica; en iris hoy: Claude con Atlassian): agrupa por tema → crea tickets en `TRACKER` → `docs/tickets/<NUEVO>/spec.md` (hallazgo, link al PR, ticket padre) → comenta links en el PR → push de docs a `main`.
+
+### 13.7 Identidad
+Los agentes usan la cuenta `gh` de iris (la misma del dueño). Sin approve/request-changes en modo self; el veredicto vive en el marcador HTML.
+
+## 14. Bot de Telegram (`relay-bot`, iris)
+
+- Dos loops en un servicio `systemd --user` (`Restart=always`):
+  - **Entrada**: long-polling `getUpdates` (offset persistido).
+  - **Salida**: lee `hc events --label relay=1 --json` y la cola de notificaciones de relay. Eventos útiles (formato verificado): `type=status` con `status.state=blocked`, `kind=question`, `msg`; `type=turn`; fin de terminal.
+- **Seguridad:** ignora todo `chat.id ≠ TELEGRAM_CHAT_ID`; allowlist de comandos; argumentos validados por regex (`TICKET=^[A-Z][A-Z0-9]+-[0-9]+$`, repo ∈ alias, agente ∈ adaptadores instalados ∩ `ALLOWED_AGENTS`); nunca texto libre a una shell.
+
+| Entrada | Acción |
+|---|---|
+| Reply a una pregunta / botón de opción | `relay reply <T> "<texto>"` |
+| `/dispatch <T> <repo> [agent]` | encola `implement` (ramas ya pusheadas) |
+| `/status` | `relay status --remote` resumido |
+| `/reply <T> <texto>` | igual que reply |
+| `/review <T> continue\|merge\|takeover` | `relay review …` |
+| `/sync` | `relay sync` en los workspaces de iris |
+| `/logs <T>` | `hc read iris/<t> --lines 30` |
+
+Mensajes salientes: pregunta (con opciones), listo para probar, mergeado, need-input, job fallido, `blocked` no reconocido, turno terminado sin `relay finish`.
+
+## 15. Skills
+
+Una sola fuente en `relay/skills/` (formato `SKILL.md`, común a ambos agentes); `install.sh` crea symlinks en el `AGENT_SKILLS_DIR` de cada adaptador instalado. Los prompts invocan skills por texto ("usá la skill X"), nunca con slash commands propios de un agente. Las instrucciones de proyecto se escriben una vez en `AGENTS.md` y el adaptador declara si necesita un alias (Claude: `CLAUDE.md` → `@AGENTS.md`).
+
+| Skill | Uso | Contrato |
+|---|---|---|
+| `relay-protocol` | Siempre | No adivinar negocio: pregunta nativa si el agente la tiene y hay opciones, si no `relay-ask`, y terminar el turno. Ante `prompt park`: question.md + WIP + `relay finish parked`. Commits atómicos con `<T>`. Nunca abrir PR. Terminar con `relay finish`. No tocar `.env`. Respetar `VALIDATION_LEVEL`. |
+| `relay-spec` | Fase 1, local | Lee el ticket del tracker (MCP), entrevista al humano, escribe `spec.md`: Contexto · Alcance · Fuera de alcance · Criterios de aceptación verificables · Repos afectados · Notas UX/prototipo. |
+| `relay-handover` | `switch-*` | Llama `relay pack-context` y redacta `handover.md`: Trabajo completado · Decisiones técnicas (con porqué) · Estado WIP · Problemas abiertos · **Immediate Next Steps**. ~150 líneas máx. |
+| `adversarial-review` | Reviewer self | Diff vs `spec.md` (criterio por criterio), validación, bugs, regresiones. Formato §13.1. BLOCKER = rompe algo o contradice la spec sin salida sin el humano; MAJOR = criterio incumplido o bug real; MINOR = calidad/consistencia. |
+| `pr-resolve-comments` | Fixer | Último review (marcador relay o comentarios humanos) → corrige MAJOR/MINOR → valida → push → responde `<!-- relay-fix -->`. No toca BLOCKERs. |
+| `followup-tickets` | Tras la ronda final con MINOR | §13.6. |
+
+## 16. Notificaciones
+
+| Dónde | Mecanismo |
+|---|---|
+| Ventana (Mac) | Nativo de herdr-app: sonido + toast cuando un agente queda `blocked` o termina sin que lo estés mirando. Configurable en `settings.json → sounds`. |
+| Celular | `relay-bot` (solo jobs de iris). |
+| Log | `~/.local/state/relay/logs/relay.log` en cada nodo. |
+
+## 17. Recursos
+
+iris: 15 GB RAM, 4 cores. `MAX_WORKERS=2` por defecto; review y fix ocupan slot. Antes de levantar la app, el job verifica que no haya otra `app-*` viva y la baja si es de otro ticket.
+
+## 18. Resultados del spike F0 (2026-12-18)
+
+| # | Verificación | Resultado |
+|---|---|---|
+| V0 | Herramienta | Es **herdr-app 0.1.21 + herdr-core `hc` 0.1.23**, no el TUI `herdr`. La Mac ya tiene a iris como máquina hc conectada. |
+| V1 | Terminal lanzada por script aparece en vivo en la ventana | ✔ Tanto `hc run` desde iris como `hc run --on iris` desde la Mac, con label `herdr.space`, aparecen como tabs nuevas. |
+| V2 | Agente interactivo con prompt inicial | ✔ `hc run --bg … claude --dangerously-skip-permissions "<tarea>"`; la tarea sobrevive a los diálogos. Codex requiere `--no-daemon`. |
+| V3 | Notificaciones | ✔ Nativas de herdr-app (sonido + toast en blocked/done). No hay comando CLI de notificación; no hace falta. |
+| V4 | Control remoto desde la Mac | ✔ `hc get/read/send/keys iris/<t>` (~20 ms). `hc exec --on iris` para comandos. |
+| V5 | Timeout de tools para preguntas | ✔ Resuelto por diseño: `relay-ask` no bloquea; Claude usa `AskUserQuestion` (detectado como `blocked/question` con texto y opciones). Respuesta en caliente verificada con `keys` + `send --force`. |
+| V6 | MCP del tracker en iris | ✔ Claude en iris tiene conectado el MCP del tracker. |
+| V7 | Resume con contexto | ✔ `claude --resume <id> "<prompt>"` recordó la respuesta previa. `--session-id <uuid>` permite asignar el id de antemano. |
+| V8 | Skills de Codex | ✔ Existe `~/.codex/skills/` en iris. |
+| — | Diálogos de arranque | ⚠ Ver §8.4: dos no los detecta hc (bypass de Claude, trust de Codex) → auto-trust por pantalla + pre-configuración. |
+| — | Codex y preguntas | ⚠ Si Codex pregunta en texto, termina el turno en `done` (indistinguible) → `relay-ask` obligatorio. |
+| — | Red | ⚠ Corte SSH de ~24 min a iris durante el spike. Los comandos de relay desde la Mac deben fallar rápido y ser reintentables; los jobs remotos no dependen de la conexión. |
+
+**Pendientes (se verifican al implementar la fase que los usa):**
+
+| # | Verificar | Fase | Si falla |
+|---|---|---|---|
+| V9 | Pre-confiar `<WORKSPACES_ROOT>` cubre los worktrees (Claude y Codex) | F2 | auto-trust por pantalla (ya diseñado) |
+| V10 | `codex resume <id> "<prompt>"` interactivo con contexto | F3 | sesión nueva con docs |
+| V11 | `hc label` posterior hace visible una terminal oculta | F2 | relanzar con label al abrir el space |
+| V12 | Elegir opción de `AskUserQuestion` con varias preguntas en un mismo diálogo | F3 | pedir a Claude una pregunta por diálogo (skill) |
+
+## 19. Fases de implementación
+
+| Fase | Entregable | Criterio de salida |
+|---|---|---|
+| ~~F0~~ | Spike | ✔ §18 |
+| ~~F1~~ | `lib/{common,config,workspace,git,gh}`, `relay setup/init/branch/sync/status` (local), `install.sh`, 38 tests bats + shellcheck | ✔ 2026-12-18 · pasa en macOS (bash 5.3) y en iris (Linux) |
+| F2 | `lib/{queue,hc,agents}`, `relay-worker`, `dispatch`, `finish`, `view`, prompts, `relay-protocol`, auto-trust | Un ticket real se implementa en iris y se ve en vivo desde la Mac |
+| F3 | Preguntas (`AskUserQuestion` + `relay-ask`), `reply`, park/resume, `relay-bot` + systemd | Pregunta respondida en caliente desde Telegram y desde la Mac; timeout → parked → reply → resume con contexto |
+| F4 | `switch-remote/local`, `pack-context`, `relay-handover`, WIP | Ida y vuelta Mac↔iris sin perder cambios ni contexto |
+| F5 | `relay pr`, loop self, `adversarial-review`, `pr-resolve-comments`, `followup-tickets`, `merge()`, need-input | PR de prueba recorre LGTM, MINOR→tickets, MAJOR→need-input |
+| F6 | Modo other + `relay-poll.timer` | Review humano real dispara fix y merge |
+| F7 | Hardening: rotación de logs, `relay doctor`, docs de uso | — |
+
+## 20. Fuera de alcance (v1)
+
+Worktrees en la Mac · Telegram para agentes locales · más de un nodo remoto · GitHub App / identidad bot · webhooks.

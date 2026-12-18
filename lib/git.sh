@@ -194,3 +194,17 @@ git_push_branch() {
   grep -v '^remote:' <<<"$out" >&2 || true
   return 1
 }
+
+# git_branch_sync_state <dir> <rama> → new | ahead | uptodate | behind | diverged
+# (rama local respecto de origin/<rama>; requiere fetch previo)
+git_branch_sync_state() {
+  local dir=$1 b=$2 l r
+  git_remote_branch_exists "$dir" "$b" || { echo new; return 0; }
+  l=$(git -C "$dir" rev-parse "refs/heads/$b")
+  r=$(git -C "$dir" rev-parse "refs/remotes/origin/$b")
+  if [[ $l == "$r" ]]; then echo uptodate
+  elif git -C "$dir" merge-base --is-ancestor "$r" "$l"; then echo ahead
+  elif git -C "$dir" merge-base --is-ancestor "$l" "$r"; then echo behind
+  else echo diverged
+  fi
+}

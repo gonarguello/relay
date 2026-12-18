@@ -54,15 +54,26 @@ cmd_dispatch() {
     if git_has_origin "$dir"; then url_pairs+=("$repo=$(g "$dir" remote get-url origin)"); fi
     if git_local_branch_exists "$dir" "$branch"; then push_dirs+=("$dir"); fi
   done
+  local -A sync_state=()
   for dir in "${push_dirs[@]}"; do
     if [[ $(git_current_branch "$dir") == "$branch" ]]; then git_require_clean "$dir"; fi
+    git_fetch "$dir" || die "no pude hacer fetch en $(basename "$dir")"
+    sync_state[$dir]=$(git_branch_sync_state "$dir" "$branch")
+    [[ ${sync_state[$dir]} != diverged ]] ||
+      die "$(basename "$dir"): $branch local y origin/$branch divergieron; resolvelo antes de despachar"
   done
   remote_check
 
-  # --- push ---
+  # --- push (solo lo que está adelante de origin) ---
   for dir in "${push_dirs[@]}"; do
-    git_push_branch "$dir" "$branch" || die "no pude pushear $branch en $(basename "$dir")"
-    log_ok "$(basename "$dir"): $branch pusheada"
+    case ${sync_state[$dir]} in
+      new | ahead)
+        git_push_branch "$dir" "$branch" || die "no pude pushear $branch en $(basename "$dir")"
+        log_ok "$(basename "$dir"): $branch pusheada"
+        ;;
+      uptodate) log_ok "$(basename "$dir"): $branch ya está al día en origin" ;;
+      behind) log_info "$(basename "$dir"): origin/$branch tiene commits que no están acá (se usa origin)" ;;
+    esac
   done
 
   # --- ventana + cola ---

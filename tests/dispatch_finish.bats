@@ -44,6 +44,21 @@ job_file() { ls "$RELAY_STATE_DIR"/queue/pending/*.job | head -1; }
   grep -q '^AGENT="codex"$' "$(job_file)"
 }
 
+@test "dispatch no pushea ramas atrasadas y frena si divergieron" {
+  "$RELAY" init ACME-5 web 2>/dev/null
+  git -C "$WS/acme-web" push -q -u origin feat/ACME-5 2>/dev/null
+  d=$(other_clone acme-web)
+  git -C "$d" fetch -q origin && git -C "$d" checkout -q -b feat/ACME-5 origin/feat/ACME-5
+  echo r >"$d/r.txt"; git -C "$d" add r.txt; git -C "$d" commit -q -m remoto; git -C "$d" push -q origin feat/ACME-5 2>/dev/null
+  run "$RELAY" dispatch ACME-5
+  [ "$status" -eq 0 ]
+  [[ $output == *"acme-web: origin/feat/ACME-5 tiene commits que no están acá"* ]]
+  echo l >"$WS/acme-web/l.txt"; git -C "$WS/acme-web" add l.txt; git -C "$WS/acme-web" commit -q -m local
+  run "$RELAY" dispatch ACME-5
+  [ "$status" -ne 0 ]
+  [[ $output == *"divergieron"* ]]
+}
+
 @test "dispatch reutiliza un space existente y encola igual con herdr-app cerrado" {
   echo '{"spaces":[{"id":"iris/spOLD","name":"relay-acme","machine":"iris"}]}' >"$FAKE_HC_DIR/app-spaces.json"
   "$RELAY" init ACME-5 2>/dev/null

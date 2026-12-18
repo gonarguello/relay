@@ -518,7 +518,8 @@ Los agentes usan la cuenta `gh` de iris (la misma del dueño). Sin approve/reque
 - Dos loops en un servicio `systemd --user` (`Restart=always`):
   - **Entrada**: long-polling `getUpdates` (offset persistido).
   - **Salida**: lee `hc events --label relay=1 --json` y la cola de notificaciones de relay. Eventos útiles (formato verificado): `type=status` con `status.state=blocked`, `kind=question`, `msg`; `type=turn`; fin de terminal.
-- **Seguridad:** ignora todo `chat.id ≠ TELEGRAM_CHAT_ID`; allowlist de comandos; argumentos validados por regex (`TICKET=^[A-Z][A-Z0-9]+-[0-9]+$`, repo ∈ alias, agente ∈ adaptadores instalados ∩ `ALLOWED_AGENTS`); nunca texto libre a una shell.
+- **Un grupo por proyecto** (decisión 2026-12-18): `TELEGRAM_CHAT_<ws>` (grupo del proyecto; `-` y `.` del nombre pasan a `_`) y `TELEGRAM_USERS_<ws>` (IDs de usuario autorizados) en `machine.conf` del nodo, no en docs: la lista de quién puede darle instrucciones a un agente con permisos totales la controla el dueño del nodo. Sin grupo → `TELEGRAM_CHAT_ID` (chat personal). El dueño siempre puede responder. Un miembro no autorizado se ignora y el dueño recibe por privado su ID y la línea para autorizarlo. Los replies y botones valen solo sobre mensajes que el bot mandó a ese mismo chat; `/reply`, `/status` y `/logs` en un grupo ven solo tickets de su proyecto. Quién respondió queda en `answer.json`/`answer.md` (`por @usuario`). Con privacy mode (default) el bot solo recibe comandos y replies a sus mensajes, que es todo lo que usa. Si cada miembro tiene su nodo, cada nodo corre su bot y todos pueden estar en el mismo grupo.
+- **Seguridad:** ignora todo chat que no sea `TELEGRAM_CHAT_ID` ni un `TELEGRAM_CHAT_<ws>`; en grupos, todo usuario fuera de la lista; allowlist de comandos; argumentos validados por regex (`TICKET=^[A-Z][A-Z0-9]+-[0-9]+$`, repo ∈ alias, agente ∈ adaptadores instalados ∩ `ALLOWED_AGENTS`); nunca texto libre a una shell.
 
 | Entrada | Acción |
 |---|---|

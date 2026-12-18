@@ -133,13 +133,14 @@ job_log() { # <job_id> <mensaje>
   relay_log "job $1: $2"
 }
 
-# queue_list → TSV: ESTADO ID TIPO TICKET RAMA AGENTE (sin encabezado)
+# queue_list [workspace] → TSV: ESTADO ID TIPO TICKET RAMA AGENTE (sin encabezado)
 queue_list() {
-  local state f
+  local ws=${1:-} state f
   for state in running pending; do
     for f in "$(queue_dir)/$state"/*.job; do
       [[ -f $f ]] || continue
       job_read "$f" || continue
+      if [[ -n $ws && ${JOB[WORKSPACE]:-} != "$ws" && ${JOB[WORKSPACE]//[^A-Za-z0-9_]/_} != "$ws" ]]; then continue; fi
       printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$state" "${JOB[JOB_ID]}" "${JOB[TYPE]}" "${JOB[TICKET]}" \
         "${JOB[BRANCH]:--}" "${JOB[AGENT]:--}"
     done

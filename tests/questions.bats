@@ -186,10 +186,11 @@ with_telegram() {
   mkdir -p "$HOME/.claude/projects/x"
   : >"$HOME/.claude/projects/x/$sid.jsonl"
   unset RELAY_ASK_TIMEOUT
-  run "$W" reply --ask "$id-1" --via telegram ACME-1 "USD"
+  run "$W" reply --ask "$id-1" --via telegram --by @juan ACME-1 "USD"
   [ "$status" -eq 0 ]
   [[ $output == *"respuesta guardada en answer.md; retomando"* ]]
   git --git-dir="$REMOTES/acme-docs.git" show feat/ACME-1:tickets/ACME-1/answer.md | grep -qx USD
+  git --git-dir="$REMOTES/acme-docs.git" show feat/ACME-1:tickets/ACME-1/answer.md | grep -q 'vía telegram por @juan' 
   rid=$(basename "$(ls "$RELAY_STATE_DIR"/queue/pending/*.job)" .job)
   rid=${rid#*-}
   grep -q "RESUME_SESSION=\"$sid\"" "$RELAY_STATE_DIR"/queue/pending/*.job

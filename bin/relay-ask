@@ -50,7 +50,7 @@ main() {
   [[ $job =~ $JOB_ID_RE ]] || die "RELAY_JOB_ID inválido"
   ticket_valid "$ticket" || die "RELAY_TICKET inválido"
   config_load_machine
-  if ! id=$(ask_create "$job" "$ticket" relay-ask "$question" "$@"); then
+  if ! id=$(ask_create "$job" "$ticket" "${RELAY_WORKSPACE:-}" relay-ask "$question" "$@"); then
     echo "Ya hay una pregunta tuya esperando respuesta. Terminá tu turno y esperá."
     return 0
   fi

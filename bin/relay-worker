@@ -49,15 +49,15 @@ relay-worker — cola y ejecución de jobs (nodo remoto)
   drain                         inicia un runner por cada slot libre (MAX_WORKERS)
   run-slot <n>                  (interno) procesa jobs mientras haya pendientes
   run-job <archivo.job>         ejecuta un job en primer plano (debug)
-  list                          jobs en curso y pendientes
+  list [--workspace <ws>]       jobs en curso y pendientes
   cancel <JOB_ID>               marca el job como fallido; el supervisor libera el slot
   info                          JSON con versión, nodo y WORKSPACES_ROOT
   ensure-dir <workspace>        crea <WORKSPACES_ROOT>/<workspace> e imprime la ruta
   set-space <workspace> <id>    guarda el space de herdr-app y etiqueta los jobs vivos
-  reply [--ask <id>] [--via <canal>] <TICKET> <texto>
+  reply [--ask <id>] [--via <canal>] [--by <quién>] [--workspace <ws>] <TICKET> <texto>
                                 responde la pregunta del agente: en caliente si el job sigue
                                 vivo, o en frío (answer.md + job resume) si está estacionado
-  asks                          preguntas pendientes (TSV: ask_id ticket pregunta)
+  asks [--workspace <ws>]       preguntas pendientes (TSV: ask_id ticket pregunta)
 EOF
 }
 
@@ -140,7 +140,11 @@ notify() { # <nivel: error|request|info> <job_id> <mensaje> — log del job y Te
   local type=info
   job_log "$2" "[$1] $3"
   if [[ $1 == error ]]; then type=error; fi
-  notify_push "$type" "$2" "${JOB[TICKET]:-}" "$3"
+  notify_push "$type" "$2" "${JOB[WORKSPACE]:-}" "${JOB[TICKET]:-}" "$3"
+}
+
+npush() { # <tipo> <texto> [ask_id] — notificación del job actual (JOB)
+  notify_push "$1" "${JOB[JOB_ID]}" "${JOB[WORKSPACE]:-}" "${JOB[TICKET]:-}" "$2" "${3:-}"
 }
 
 # Corre un comando con tope de tiempo si hay `timeout` (Linux); si no, directo.
@@ -251,7 +255,7 @@ job_supervise() {
       job_log "$id" "el agente cerró con: $(job_agent_status "$id")"
       if [[ -f $jd/ask.json ]]; then
         ask_resolve "$id" closed "" ""
-        notify_push resolved "$id" "${JOB[TICKET]}" "cerrada: el agente terminó sin esperar la respuesta"
+        npush resolved "cerrada: el agente terminó sin esperar la respuesta"
       fi
       job_close_terminal "$id" "$term" "$(job_agent_status "$id")"
       return 0
@@ -319,15 +323,16 @@ ask_tick() {
     [[ $status == blocked && $kind == question ]] || return 1
     q=$(parse_native_question "$msg")
     mapfile -t opts < <(jq -r '.options[]' <<<"$q")
-    aid=$(ask_create "$id" "${JOB[TICKET]}" native "$(jq -r .question <<<"$q")" "${opts[@]}") || return 0
+    aid=$(ask_create "$id" "${JOB[TICKET]}" "${JOB[WORKSPACE]}" native "$(jq -r .question <<<"$q")" "${opts[@]}") || return 0
     job_log "$id" "pregunta $aid (diálogo del agente): ${msg#answer: }"
   fi
   aid=$(ask_get "$id" .id)
   via=$(ask_get "$id" .via)
   if [[ $(ask_get "$id" .notified) != true ]]; then
-    ask_update "$id" '.notified = true'
+    # shellcheck disable=SC2016 # $w es una variable de jq
+    ask_update "$id" '.notified = true | .workspace = $w' --arg w "${JOB[WORKSPACE]}"
     [[ $via == native ]] || job_log "$id" "pregunta $aid (relay-ask): $(ask_get "$id" .question)"
-    notify_push question "$id" "${JOB[TICKET]}" "$(ask_get "$id" .question)" "$aid"
+    npush question "$(ask_get "$id" .question)" "$aid"
   fi
 
   if [[ $via == native ]]; then
@@ -337,7 +342,7 @@ ask_tick() {
       # el diálogo se cerró sin pasar por relay: lo respondió el humano en la ventana
       ask_resolve "$id" window "" window
       job_log "$id" "pregunta $aid respondida en la ventana"
-      notify_push resolved "$id" "${JOB[TICKET]}" "respondida en la ventana" "$aid"
+      npush resolved "respondida en la ventana" "$aid"
       return 1
     fi
   else
@@ -351,7 +356,7 @@ ask_tick() {
       # respondieron en la ventana (no se compara el turn: Codex no lo incrementa en hc)
       ask_resolve "$id" window "" window
       job_log "$id" "pregunta $aid respondida en la ventana"
-      notify_push resolved "$id" "${JOB[TICKET]}" "respondida en la ventana" "$aid"
+      npush resolved "respondida en la ventana" "$aid"
       return 1
     fi
   fi
@@ -365,12 +370,13 @@ ask_tick() {
 
 # Entrega en caliente la respuesta registrada en answer.json.
 ask_deliver() {
-  local id=$1 term=$2 jd ask text via aid
+  local id=$1 term=$2 jd ask text via by aid
   jd=$(job_dir "$id")
   ask=$(<"$jd/ask.json")
   aid=$(jq -r .id <<<"$ask")
   text=$(jq -r .text "$jd/answer.json")
   via=$(jq -r '.via // "cli"' "$jd/answer.json")
+  by=$(jq -r '.by // ""' "$jd/answer.json")
   if [[ $(jq -r .via <<<"$ask") == native ]]; then
     if ! declare -F agent_answer_native >/dev/null || ! agent_answer_native "$term" "$ask" "$text"; then
       rm -f "$jd/answer.json"
@@ -381,9 +387,9 @@ ask_deliver() {
     with_timeout 30 "$HC_BIN" send "$term" "Respuesta del humano a tu pregunta: $text" >/dev/null ||
       { notify error "$id" "no pude escribirle la respuesta de $aid al agente"; return 0; }
   fi
-  ask_resolve "$id" answered "$text" "$via"
-  job_log "$id" "pregunta $aid respondida ($via): $text"
-  notify_push resolved "$id" "${JOB[TICKET]}" "respondida ($via): $text" "$aid"
+  ask_resolve "$id" answered "$text" "$via" "$by"
+  job_log "$id" "pregunta $aid respondida ($via${by:+, $by}): $text"
+  npush resolved "respondida${by:+ por $by} ($via): $text" "$aid"
 }
 
 # Nadie respondió a tiempo: el agente escribe question.md, guarda el WIP y se estaciona.
@@ -402,7 +408,7 @@ ask_park() {
     notify error "$id" "no pude pedirle al agente que se estacione"
   ask_resolve "$id" timeout "" ""
   job_log "$id" "pregunta $aid sin respuesta en $(cfg ASK_TIMEOUT)s: le pedí estacionar el ticket"
-  notify_push resolved "$id" "${JOB[TICKET]}" \
+  npush resolved \
     "sin respuesta en $(cfg ASK_TIMEOUT)s: el ticket queda estacionado. Respondé igual y se retoma." "$aid"
 }
 
@@ -454,7 +460,7 @@ job_notify_end() {
     cancelled) text="cancelado" ;;
     *) text="❌ falló (log: jobs/$id/log)"; type=error ;;
   esac
-  notify_push "$type" "$id" "${JOB[TICKET]}" "$text${summary:+ — $summary}"
+  npush "$type" "$text${summary:+ — $summary}"
 }
 
 # --- comandos -----------------------------------------------------------------------------
@@ -504,10 +510,11 @@ cmd_run_job() {
   job_run "$file"
 }
 
-cmd_list() {
-  local rows
+cmd_list() { # [--workspace <ws>]
+  local rows ws=''
+  if [[ ${1:-} == --workspace ]]; then ws=${2:-}; fi
   queue_init
-  rows=$(queue_list)
+  rows=$(queue_list "$ws")
   if [[ -z $rows ]]; then
     log_info "no hay jobs en curso ni pendientes"
     return 0
@@ -581,11 +588,13 @@ _last_done_job_of() { # <ticket> → deja en JOB el último job terminado del ti
 }
 
 cmd_reply() {
-  local ask='' via=cli ticket text id pending jd state i
+  local ask='' via=cli by='' only_ws='' ticket text id pending jd state i
   while (($#)); do
     case $1 in
       --ask) ask=${2:-}; shift 2 ;;
       --via) via=${2:-}; shift 2 ;;
+      --by) by=${2:-}; shift 2 ;;
+      --workspace) only_ws=${2:-}; shift 2 ;;
       --) shift; break ;;
       -*) die "opción desconocida: $1" ;;
       *) break ;;
@@ -597,7 +606,10 @@ cmd_reply() {
   ((${#text} <= 4000)) || die "la respuesta es demasiado larga (máx. 4000 caracteres)"
   [[ $via =~ ^[a-z]{1,16}$ ]] || die "canal inválido: $via"
   if [[ -n $ask && ! $ask =~ $ASK_ID_RE ]]; then die "id de pregunta inválido: $ask"; fi
+  [[ $by =~ ^[@A-Za-z0-9_.:\ -]{0,64}$ ]] || die "autor inválido"
+  [[ $only_ws =~ ^[A-Za-z0-9._-]*$ ]] || die "workspace inválido"
   queue_init
+  if [[ -n $only_ws ]]; then _reply_check_workspace "$ticket" "$only_ws"; fi
 
   # --- en caliente: el agente sigue vivo esperando ---
   id=$(_running_job_of "$ticket")
@@ -608,8 +620,8 @@ cmd_reply() {
     fi
     jd=$(job_dir "$id")
     [[ ! -f $jd/answer.json ]] || die "ya hay una respuesta en camino para $pending"
-    jq -n --arg a "$pending" --arg t "$text" --arg v "$via" --argjson at "$(date +%s)" \
-      '{ask_id: $a, text: $t, via: $v, at: $at}' | write_atomic "$jd/answer.json"
+    jq -n --arg a "$pending" --arg t "$text" --arg v "$via" --arg b "$by" --argjson at "$(date +%s)" \
+      '{ask_id: $a, text: $t, via: $v, by: $b, at: $at}' | write_atomic "$jd/answer.json"
     for ((i = 0; i < ${RELAY_REPLY_WAIT:-20}; i++)); do
       [[ -f $jd/answer.json ]] || break
       sleep 1
@@ -632,13 +644,25 @@ cmd_reply() {
   if [[ -n $id ]]; then
     die "$ticket tiene un job en curso ($id) pero el agente no está esperando una respuesta (si se está estacionando, reintentá en un minuto)"
   fi
-  reply_cold "$ticket" "$text" "$via"
+  reply_cold "$ticket" "$text" "$via" "$by"
+}
+
+# El ticket tiene que ser de ese workspace (respuestas desde el grupo de un proyecto).
+_reply_check_workspace() {
+  local ticket=$1 ws=$2 id
+  id=$(_running_job_of "$ticket")
+  if [[ -n $id ]]; then
+    job_read "$(queue_dir)/running/$id.job"
+  else
+    _last_done_job_of "$ticket" || die "$ticket no tiene jobs en este nodo"
+  fi
+  [[ $(tg_ws_key "${JOB[WORKSPACE]:-}") == "$(tg_ws_key "$ws")" ]] || die "$ticket no es de este proyecto"
 }
 
 # En frío: el ticket quedó estacionado. Guarda answer.md en docs y encola un resume que
 # retoma la sesión anterior del agente.
 reply_cold() {
-  local ticket=$1 text=$2 via=$3 prev result root wt branch sid newid k
+  local ticket=$1 text=$2 via=$3 by=${4:-} prev result root wt branch sid newid k
   _last_done_job_of "$ticket" || die "$ticket no tiene jobs en este nodo"
   prev=${JOB[JOB_ID]}
   result=$(cat "$(job_dir "$prev")/result" 2>/dev/null || true)
@@ -656,7 +680,8 @@ reply_cold() {
   mkdir -p "$wt/tickets/$ticket"
   {
     printf '# Respuesta — %s\n\n%s\n\n' "$ticket" "$text"
-    printf '<!-- relay: respondida vía %s el %s (job %s) -->\n' "$via" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$prev"
+    printf '<!-- relay: respondida vía %s%s el %s (job %s) -->\n' "$via" "${by:+ por $by}" \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$prev"
   } >"$wt/tickets/$ticket/answer.md"
   g "$wt" add "tickets/$ticket/answer.md"
   g "$wt" commit -q -m "docs($ticket): respuesta a la pregunta del agente"
@@ -664,18 +689,20 @@ reply_cold() {
   newid=$(queue_enqueue resume "TICKET=$ticket" "WORKSPACE=${P[WORKSPACE]}" "BRANCH=$branch" \
     "AGENT=${P[AGENT]}" "DOCS_URL=${P[DOCS_URL]}" "REPO_URLS=${P[REPO_URLS]}" \
     "RESUME_SESSION=$sid" "ORIGIN=$via")
-  job_log "$newid" "encolado (resume de $prev tras respuesta vía $via)"
+  job_log "$newid" "encolado (resume de $prev tras respuesta vía $via${by:+ de $by})"
   relay_log "reply $ticket vía $via → resume $newid"
   log_ok "$ticket: respuesta guardada en answer.md; retomando en $newid"
   if [[ -z ${RELAY_NO_DRAIN:-} ]]; then cmd_drain >/dev/null; fi
 }
 
-cmd_asks() {
-  local f
+cmd_asks() { # [--workspace <ws>]
+  local f ws=''
+  if [[ ${1:-} == --workspace ]]; then ws=${2:-}; fi
   queue_init
   for f in "$(relay_state_dir)"/jobs/*/ask.json; do
     [[ -f $f ]] || continue
-    jq -r '[.id, .ticket, (.question | gsub("[\t\n]"; " "))] | @tsv' "$f"
+    jq -r --arg w "$(tg_ws_key "$ws")" 'select($w == "" or ((.workspace // "") | gsub("[^A-Za-z0-9_]"; "_")) == $w)
+      | [.id, .ticket, (.question | gsub("[\t\n]"; " "))] | @tsv' "$f"
   done
 }
 
@@ -690,13 +717,13 @@ main() {
     run-slot) cmd_run_slot "$@" ;;
     claim) cmd_claim ;;
     run-job) cmd_run_job "$@" ;;
-    list) cmd_list ;;
+    list) cmd_list "$@" ;;
     cancel) cmd_cancel "$@" ;;
     info) cmd_info ;;
     ensure-dir) cmd_ensure_dir "$@" ;;
     set-space) cmd_set_space "$@" ;;
     reply) cmd_reply "$@" ;;
-    asks) cmd_asks ;;
+    asks) cmd_asks "$@" ;;
     *) die "comando desconocido: $cmd (ver relay-worker help)" ;;
   esac
 }

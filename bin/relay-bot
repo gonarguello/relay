@@ -43,7 +43,11 @@ relay-bot — Telegram para el nodo remoto
   flush      envía las notificaciones pendientes y sale
   poll       procesa los mensajes recibidos una vez y sale
 
-Config en machine.conf (chmod 600): TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID.
+Config en machine.conf (chmod 600):
+  TELEGRAM_BOT_TOKEN       token de @BotFather
+  TELEGRAM_CHAT_ID         tu chat personal (default de todos los proyectos)
+  TELEGRAM_CHAT_<ws>       grupo del proyecto <ws> (en el nombre, - y . pasan a _)
+  TELEGRAM_USERS_<ws>      IDs de usuario que pueden responder en ese grupo (vos siempre)
 EOF
 }
 
@@ -75,21 +79,75 @@ tg() {
   jq -c '.result' <<<"$out"
 }
 
-# send <texto> [reply_to] [reply_markup-json] → message_id
+# send <chat> <texto> [reply_to] [reply_markup-json] → message_id
 send() {
-  local text=$1 reply_to=${2:-} markup=${3:-null} body
+  local chat=$1 text=$2 reply_to=${3:-} markup=${4:-null} body
   ((${#text} <= 4000)) || text="…${text: -3990}"
-  body=$(jq -nc --arg c "$CHAT_ID" --arg t "$text" --arg r "$reply_to" --argjson m "$markup" \
+  body=$(jq -nc --arg c "$chat" --arg t "$text" --arg r "$reply_to" --argjson m "$markup" \
     '{chat_id: ($c | tonumber), text: $t, disable_web_page_preview: true}
      + (if $r != "" then {reply_parameters: {message_id: ($r | tonumber), allow_sending_without_reply: true}} else {} end)
      + (if $m != null then {reply_markup: $m} else {} end)')
   tg sendMessage "$body" | jq -r '.message_id'
 }
 
+# --- chats y permisos ------------------------------------------------------------------
+# TELEGRAM_CHAT_ID           chat personal del dueño del nodo (default de todo)
+# TELEGRAM_CHAT_<ws>         grupo del proyecto <ws> (clave: tg_ws_key del workspace)
+# TELEGRAM_USERS_<ws>        IDs de usuario que pueden responder en ese grupo (el dueño siempre)
+
+owner_id() { if ((CHAT_ID > 0)); then printf '%s' "$CHAT_ID"; fi; }
+
+chat_for_ws() { # <workspace> → chat del grupo del proyecto o el personal
+  local c=''
+  if [[ -n $1 ]]; then c=$(cfg "TELEGRAM_CHAT_$(tg_ws_key "$1")"); fi
+  if [[ $c =~ ^-?[0-9]+$ ]]; then printf '%s' "$c"; else printf '%s' "$CHAT_ID"; fi
+}
+
+# ws_for_chat <chat> → clave del proyecto de ese grupo ("" = chat personal); falla si no es nuestro.
+ws_for_chat() {
+  local chat=$1 k
+  if [[ $chat == "$CHAT_ID" ]]; then return 0; fi
+  for k in "${!RELAY_CFG[@]}"; do
+    if [[ $k == TELEGRAM_CHAT_?* && ${RELAY_CFG[$k]} == "$chat" ]]; then
+      printf '%s' "${k#TELEGRAM_CHAT_}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+authorized() { # <chat> <clave-ws> <from_id>
+  local chat=$1 key=$2 from=$3 u users
+  [[ $from =~ ^[0-9]+$ ]] || return 1
+  if ((chat > 0)); then [[ $from == "$chat" ]]; return; fi   # chat privado: es esa persona
+  if [[ $from == "$(owner_id)" ]]; then return 0; fi
+  users=$(cfg "TELEGRAM_USERS${key:+_$key}")
+  for u in $users; do [[ $u == "$from" ]] && return 0; done
+  return 1
+}
+
+# Quién respondió, para answer.md: @usuario, o nombre, o id.
+author_of() { # <objeto from (json)>
+  jq -r 'if .username then "@" + .username
+         elif .first_name then ([.first_name, .last_name // empty] | join(" "))
+         else "id:" + (.id | tostring) end' <<<"$1" | tr -cd '@A-Za-z0-9_.: -' | cut -c1-64
+}
+
+warn_owner() { # <texto>
+  local o
+  o=$(owner_id)
+  if [[ -n $o ]]; then send "$o" "$1" >/dev/null || true; fi
+}
+
 # --- salida: notificaciones -----------------------------------------------------------
+# msgmap.json: msgs["<chat>:<message_id>"] = {ask, ticket}; asks[<ask_id>] = {chat, msg, text}
 
 msgmap_file() { printf '%s/msgmap.json' "$(bot_dir)"; }
-msgmap_get() { jq -r "$1 // empty" "$(msgmap_file)" 2>/dev/null || true; }
+msgmap_get() { # <filtro jq> [args jq…]
+  local filter=$1
+  shift
+  jq -r "$@" "$filter // empty" "$(msgmap_file)" 2>/dev/null || true
+}
 msgmap_set() { # <filtro> [args jq…] — solo lo escribe el loop de salida
   local f filter=$1
   shift
@@ -99,12 +157,13 @@ msgmap_set() { # <filtro> [args jq…] — solo lo escribe el loop de salida
 }
 
 send_notification() { # <archivo> → 0 enviado o descartable, 1 reintentar
-  local f=$1 n type ticket text ask q markup mid rc=0 base
+  local f=$1 n type ticket text ask q markup mid rc=0 base chat
   n=$(<"$f")
   type=$(jq -r .type <<<"$n")
   ticket=$(jq -r .ticket <<<"$n")
   text=$(jq -r .text <<<"$n")
   ask=$(jq -r '.ask_id // empty' <<<"$n")
+  chat=$(chat_for_ws "$(jq -r '.workspace // empty' <<<"$n")")
   case $type in
     question)
       q=$(ask_find "$ask" 2>/dev/null || true)
@@ -113,24 +172,28 @@ send_notification() { # <archivo> → 0 enviado o descartable, 1 reintentar
       markup=$(jq -c --arg a "$ask" '.options | to_entries
         | if length == 0 then null
           else {inline_keyboard: [.[] | [{text: (.value[0:60]), callback_data: "a|\($a)|\(.key)"}]]} end' <<<"$q")
-      mid=$(send "$base" '' "$markup") || return $(($? == 2 ? 0 : 1))
+      mid=$(send "$chat" "$base" '' "$markup") || return $(($? == 2 ? 0 : 1))
       # shellcheck disable=SC2016 # variables de jq
-      msgmap_set '.msgs[$m] = {ask: $a, ticket: $t} | .asks[$a] = {msg: $m, text: $b}' \
-        --arg m "$mid" --arg a "$ask" --arg t "$ticket" --arg b "$base"
+      msgmap_set '.msgs[$c + ":" + $m] = {ask: $a, ticket: $t} | .asks[$a] = {chat: $c, msg: $m, text: $b}' \
+        --arg c "$chat" --arg m "$mid" --arg a "$ask" --arg t "$ticket" --arg b "$base"
       ;;
     resolved)
-      mid=$(msgmap_get ".asks[\"$ask\"].msg")
-      if [[ -n $mid ]]; then
-        base=$(msgmap_get ".asks[\"$ask\"].text")
-        tg editMessageText "$(jq -nc --arg c "$CHAT_ID" --arg m "$mid" --arg t "$base"$'\n\n'"→ $text" \
+      # shellcheck disable=SC2016 # variables de jq
+      mid=$(msgmap_get '.asks[$a].msg' --arg a "$ask")
+      if [[ -n $ask && -n $mid ]]; then
+        # shellcheck disable=SC2016
+        chat=$(msgmap_get '.asks[$a].chat' --arg a "$ask")
+        # shellcheck disable=SC2016
+        base=$(msgmap_get '.asks[$a].text' --arg a "$ask")
+        tg editMessageText "$(jq -nc --arg c "$chat" --arg m "$mid" --arg t "$base"$'\n\n'"→ $text" \
           '{chat_id: ($c | tonumber), message_id: ($m | tonumber), text: $t}')" >/dev/null || rc=$?
       else
-        send "$ticket: $text" >/dev/null || rc=$?
+        send "$chat" "$ticket: $text" >/dev/null || rc=$?
       fi
       ((rc != 1)) || return 1
       ;;
-    error) send "⚠️ $ticket: $text" >/dev/null || { (($? == 2)) || return 1; } ;;
-    *) send "$ticket: $text" >/dev/null || { (($? == 2)) || return 1; } ;;
+    error) send "$chat" "⚠️ $ticket: $text" >/dev/null || { (($? == 2)) || return 1; } ;;
+    *) send "$chat" "$ticket: $text" >/dev/null || { (($? == 2)) || return 1; } ;;
   esac
   return 0
 }
@@ -148,71 +211,98 @@ flush_once() {
 # Saca el símbolo inicial de los mensajes de log (✔, ✖, ⚠…).
 plain() { sed 's/^[^[:alnum:]]* //'; }
 
+# Contexto del update que se está procesando.
+U_CHAT='' U_KEY='' U_BY=''
+
 do_reply() { # <ticket> <texto> <ask_id|''> <message_id para contestar>
   local ticket=$1 text=$2 ask=$3 mid=$4 out
-  local -a args=(reply --via telegram)
+  local -a args=(reply --via telegram --by "$U_BY")
   if [[ -n $ask ]]; then args+=(--ask "$ask"); fi
+  if [[ -n $U_KEY ]]; then args+=(--workspace "$U_KEY"); fi
   if out=$("$WORKER" "${args[@]}" "$ticket" "$text" 2>&1); then
-    send "$(plain <<<"$out")" "$mid" >/dev/null || true
+    send "$U_CHAT" "$(plain <<<"$out")" "$mid" >/dev/null || true
   else
-    send "No se pudo: $(plain <<<"$out")" "$mid" >/dev/null || true
+    send "$U_CHAT" "No se pudo: $(plain <<<"$out")" "$mid" >/dev/null || true
   fi
 }
 
 bot_help() {
-  cat <<'EOF'
+  cat <<'HELP'
 relay-bot
 • Contestá (reply) a una pregunta, o tocá una opción, para responderle al agente.
 /status — jobs en curso y preguntas pendientes
 /reply TICKET texto — responde la pregunta del ticket
 /logs TICKET — últimas líneas de la terminal del agente
-EOF
+/id — tu ID de usuario y el de este chat
+HELP
 }
 
-do_command() { # <texto> <message_id>
-  local text=$1 mid=$2 cmd rest ticket out
+do_command() { # <texto> <message_id> <from-id>
+  local text=$1 mid=$2 from=$3 cmd rest ticket out term
+  local -a scope=()
+  if [[ -n $U_KEY ]]; then scope=(--workspace "$U_KEY"); fi
   cmd=${text%% *}
   cmd=${cmd%%@*}
   rest=''
   if [[ $text == *" "* ]]; then rest=${text#* }; fi
   case $cmd in
-    /start | /help) send "$(bot_help)" "$mid" >/dev/null ;;
+    /start | /help) send "$U_CHAT" "$(bot_help)" "$mid" >/dev/null ;;
+    /id) send "$U_CHAT" "usuario: $from · chat: $U_CHAT" "$mid" >/dev/null ;;
     /status)
-      out=$("$WORKER" list 2>&1 || true)
-      out+=$'\n\n'"Preguntas pendientes:"$'\n'"$("$WORKER" asks 2>/dev/null | awk -F'\t' '{print "• " $2 ": " $3}')"
-      send "$out" "$mid" >/dev/null
+      out=$("$WORKER" list "${scope[@]}" 2>&1 || true)
+      out+=$'\n\n'"Preguntas pendientes:"$'\n'"$("$WORKER" asks "${scope[@]}" 2>/dev/null | awk -F'\t' '{print "• " $2 ": " $3}')"
+      send "$U_CHAT" "$out" "$mid" >/dev/null
       ;;
     /reply)
       ticket=${rest%% *}
-      ticket_valid "$ticket" && [[ $rest == *" "* ]] || { send "Uso: /reply TICKET texto" "$mid" >/dev/null; return 0; }
+      ticket_valid "$ticket" && [[ $rest == *" "* ]] || { send "$U_CHAT" "Uso: /reply TICKET texto" "$mid" >/dev/null; return 0; }
       do_reply "$ticket" "${rest#* }" '' "$mid"
       ;;
     /logs)
       ticket=${rest%% *}
-      ticket_valid "$ticket" || { send "Uso: /logs TICKET" "$mid" >/dev/null; return 0; }
-      out=$(hc_tail "$(tr '[:upper:]' '[:lower:]' <<<"$ticket")" 30 | sed -e 's/[[:space:]]*$//' | grep -v '^$' || true)
-      send "${out:-No hay una terminal viva para $ticket.}" "$mid" >/dev/null
+      ticket_valid "$ticket" || { send "$U_CHAT" "Uso: /logs TICKET" "$mid" >/dev/null; return 0; }
+      term=$(tr '[:upper:]' '[:lower:]' <<<"$ticket")
+      if [[ -n $U_KEY ]] && [[ $(hc_get "$term" | jq -r '.labels["relay.workspace"] // "" | gsub("[^A-Za-z0-9_]"; "_")') != "$U_KEY" ]]; then
+        send "$U_CHAT" "No hay una terminal viva de $ticket en este proyecto." "$mid" >/dev/null
+        return 0
+      fi
+      out=$(hc_tail "$term" 30 | sed -e 's/[[:space:]]*$//' | grep -v '^$' || true)
+      send "$U_CHAT" "${out:-No hay una terminal viva para $ticket.}" "$mid" >/dev/null
       ;;
-    *) send "Comando desconocido. /help" "$mid" >/dev/null ;;
+    *) send "$U_CHAT" "Comando desconocido. /help" "$mid" >/dev/null ;;
   esac
 }
 
 handle_update() { # <update-json>
-  local u=$1 chat data cbid ask idx q opt mid text reply_to ticket
+  local u=$1 chat from fromj data cbid ask idx q opt mid text reply_to ticket title
   chat=$(jq -r '(.message.chat.id // .callback_query.message.chat.id // empty) | tostring' <<<"$u")
-  if [[ $chat != "$CHAT_ID" ]]; then
-    relay_log "bot: mensaje de un chat no autorizado ($chat) ignorado"
+  fromj=$(jq -c '.message.from // .callback_query.from // {}' <<<"$u")
+  from=$(jq -r '.id // empty | tostring' <<<"$fromj")
+  [[ $chat =~ ^-?[0-9]+$ ]] || return 0
+  if ! U_KEY=$(ws_for_chat "$chat"); then
+    relay_log "bot: mensaje de un chat no configurado ($chat) ignorado"
     return 0
   fi
+  U_CHAT=$chat
+  if ! authorized "$chat" "$U_KEY" "$from"; then
+    relay_log "bot: usuario $from no autorizado en el chat $chat ignorado"
+    title=$(jq -r '(.message.chat.title // .callback_query.message.chat.title // "el grupo")' <<<"$u")
+    warn_owner "⚠️ $(author_of "$fromj") (id $from) intentó responder en \"$title\" y no está autorizado. Para autorizarlo, en machine.conf de este nodo: TELEGRAM_USERS${U_KEY:+_$U_KEY}=\"… $from\""
+    return 0
+  fi
+  U_BY=$(author_of "$fromj")
   if [[ $(jq -r 'has("callback_query")' <<<"$u") == true ]]; then
     data=$(jq -r '.callback_query.data // ""' <<<"$u")
     cbid=$(jq -r '.callback_query.id' <<<"$u")
-    mid=$(jq -r '.callback_query.message.message_id' <<<"$u")
+    mid=$(jq -r '.callback_query.message.message_id | tostring' <<<"$u")
     tg answerCallbackQuery "$(jq -nc --arg i "$cbid" '{callback_query_id: $i}')" >/dev/null || true
     [[ $data =~ ^a\|(j[0-9TZ]+-[0-9a-f]{4}-[0-9]+)\|([0-9]{1,2})$ ]] || return 0
     ask=${BASH_REMATCH[1]} idx=${BASH_REMATCH[2]}
+    # el botón tiene que estar en el mensaje que mandamos a este chat para esa pregunta
+    # shellcheck disable=SC2016 # variables de jq
+    [[ $(msgmap_get '.msgs[$k].ask' --arg k "$chat:$mid") == "$ask" ]] || return 0
     q=$(ask_find "$ask" 2>/dev/null || true)
-    [[ -n $q ]] || { send "Esa pregunta ya no existe." "$mid" >/dev/null; return 0; }
+    [[ -n $q ]] || { send "$U_CHAT" "Esa pregunta ya no existe." "$mid" >/dev/null; return 0; }
     opt=$(jq -r --argjson i "$idx" '.options[$i] // empty' <<<"$q")
     ticket=$(jq -r .ticket <<<"$q")
     [[ -n $opt ]] && ticket_valid "$ticket" || return 0
@@ -220,19 +310,23 @@ handle_update() { # <update-json>
     return 0
   fi
   text=$(jq -r '.message.text // empty' <<<"$u")
-  mid=$(jq -r '.message.message_id' <<<"$u")
+  mid=$(jq -r '.message.message_id | tostring' <<<"$u")
   [[ -n $text ]] || return 0
-  reply_to=$(jq -r '.message.reply_to_message.message_id // empty' <<<"$u")
+  reply_to=$(jq -r '.message.reply_to_message.message_id // empty | tostring' <<<"$u")
   if [[ -n $reply_to ]]; then
-    ask=$(msgmap_get ".msgs[\"$reply_to\"].ask")
-    ticket=$(msgmap_get ".msgs[\"$reply_to\"].ticket")
+    # shellcheck disable=SC2016 # variables de jq
+    ask=$(msgmap_get '.msgs[$k].ask' --arg k "$chat:$reply_to")
+    # shellcheck disable=SC2016
+    ticket=$(msgmap_get '.msgs[$k].ticket' --arg k "$chat:$reply_to")
     if [[ -n $ask ]] && ticket_valid "$ticket"; then
       do_reply "$ticket" "$text" "$ask" "$mid"
       return 0
     fi
   fi
-  if [[ $text == /* ]]; then do_command "$text" "$mid"; return 0; fi
-  send "Para responder una pregunta, contestá (reply) a su mensaje. /help" "$mid" >/dev/null
+  if [[ $text == /* ]]; then do_command "$text" "$mid" "$from"; return 0; fi
+  if ((chat > 0)); then
+    send "$U_CHAT" "Para responder una pregunta, contestá (reply) a su mensaje. /help" "$mid" >/dev/null
+  fi
 }
 
 poll_once() { # <timeout-s>
@@ -282,13 +376,13 @@ cmd_chat_id() {
     return 0
   fi
   jq -r '[.[] | (.message // .callback_query.message) | select(. != null) | .chat]
-         | unique_by(.id) | .[] | "\(.id)\t\(.first_name // .title // "")\t@\(.username // "-")"' <<<"$res"
+         | unique_by(.id) | .[] | "\(.id)\t\(.type)\t\(.title // .first_name // "")\t@\(.username // "-")"' <<<"$res"
 }
 
 cmd_test() {
   load_token
   load_chat
-  send "relay-bot conectado en $(hostname -s 2>/dev/null || hostname) ✅" >/dev/null ||
+  send "$CHAT_ID" "relay-bot conectado en $(hostname -s 2>/dev/null || hostname) ✅" >/dev/null ||
     die "Telegram rechazó el mensaje (revisá el chat id)"
   log_ok "mensaje enviado"
 }

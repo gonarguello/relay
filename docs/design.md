@@ -596,7 +596,7 @@ iris: 15 GB RAM, 4 cores. `MAX_WORKERS=2` por defecto; review y fix ocupan slot.
 | ~~F1~~ | `lib/{common,config,workspace,git,gh}`, `relay setup/init/branch/sync/status` (local), `install.sh`, 38 tests bats + shellcheck | ✔ 2026-12-18 · pasa en macOS (bash 5.3) y en iris (Linux) |
 | ~~F2~~ | ver fila siguiente | ✔ 2026-12-18 · 71 tests (fakes de hc/herdr-app/agente) + E2E real: ACME-200 en un proyecto real implementado por Claude en iris, visto en vivo en herdr-app, pregunta de negocio respondida desde la ventana, tests del proyecto 1163/1163, `relay finish ok` pusheó `feat/ACME-200` |
 | F2 | `lib/{queue,hc,agents}`, `relay-worker`, `dispatch`, `finish`, `view`, prompts, `relay-protocol`, auto-trust | Un ticket real se implementa en iris y se ve en vivo desde la Mac |
-| F3 | Preguntas (`AskUserQuestion` + `relay-ask`), `reply`, park/resume, `relay-bot` + systemd | Pregunta respondida en caliente desde Telegram y desde la Mac; timeout → parked → reply → resume con contexto · ✔ 2026-12-18 salvo Telegram real · 95 tests (fakes de hc, agente y API de Telegram) + E2E en sandbox (§19.2) |
+| F3 | Preguntas (`AskUserQuestion` + `relay-ask`), `reply`, park/resume, `relay-bot` + systemd | Pregunta respondida en caliente desde Telegram y desde la Mac; timeout → parked → reply → resume con contexto · ✔ 2026-12-18 · 98 tests (fakes de hc, agente y API de Telegram) + E2E en sandbox (§19.2) |
 | F4 | `switch-remote/local`, `pack-context`, `relay-handover`, WIP | Ida y vuelta Mac↔iris sin perder cambios ni contexto |
 | F5 | `relay pr`, loop self, `adversarial-review`, `pr-resolve-comments`, `followup-tickets`, `merge()`, need-input | PR de prueba recorre LGTM, MINOR→tickets, MAJOR→need-input |
 | F6 | Modo other + `relay-poll.timer` | Review humano real dispara fix y merge |
@@ -623,6 +623,7 @@ Sandbox en iris (`sbx`: docs + app con remotes bare locales, sin GitHub), ticket
 | `relay-ask` → timeout → park → reply en frío → `codex resume` | Codex | ✔ question.md con contexto y opciones; resume con la misma sesión (V10) |
 | Pregunta nativa → timeout → park → reply en frío → `claude --resume` | Claude | ✔ |
 | Respondida en la ventana | Claude / Codex | ✔ `window` (Codex tras el arreglo de abajo) |
+| Pregunta en el grupo de Telegram del proyecto → botón desde el celular | Claude | ✔ SBX-8: respondida en 19 s por @usuario, mensaje editado, commit en ARS |
 
 - **Corte de conexión de ~15 min** durante la prueba: iris siguió sola (las preguntas vencieron y los tickets se estacionaron); al volver, `relay reply` los retomó. Confirma que los jobs no dependen de la Mac.
 - **hc no incrementa `turn` en Codex** cuando recibe input: la respuesta en la ventana de `relay-ask` se detecta por "estaba esperando y volvió a trabajar sin entrega de relay".

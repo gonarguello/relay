@@ -23,7 +23,11 @@ case ${FAKE_AGENT_MODE:-ok} in
       relay-ask "¿En qué moneda?" ARS USD >>"$FAKE_HC_DIR/agent.ask.out"
       echo '{"state":"done"}' >"$T.status"
     else
-      printf '  Ask · Moneda\n  ¿En qué moneda?\n  ❯ 1. ARS\n    2. USD\n    3. Type something else\n' >"$T.screen"
+      if [[ ${FAKE_DIALOG:-} == v2 ]]; then # Claude ≥ 2.1.33x: descripciones y "Chat about this"
+        printf '  ¿En qué moneda?\n\n❯ 1. ARS\n     Pesos\n  2. USD\n     Dólares\n  3. Type something.\n────\n  4. Chat about this\n\nEnter to select\n' >"$T.screen"
+      else
+        printf '  Ask · Moneda\n  ¿En qué moneda?\n  ❯ 1. ARS\n    2. USD\n    3. Type something else\n' >"$T.screen"
+      fi
       echo '{"state":"blocked","kind":"question","msg":"answer: ¿En qué moneda? (ARS · USD)"}' >"$T.status"
     fi
     for _ in $(seq 300); do

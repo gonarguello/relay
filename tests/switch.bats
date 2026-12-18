@@ -192,6 +192,9 @@ local_work() {
   remote env FAKE_AGENT_MODE=work "$W" run-slot 1 &
   slot=$!
   wait_for 20 term_idle acme-1 "$RHC"
+  # el hc local también lista la terminal remota (iris/…): no es un agente local
+  echo '{"address":"iris/t1","state":"live","agent":"claude-code","cwd":"/x","labels":{"relay.ticket":"ACME-1"}}' \
+    >"$FAKE_HC_DIR/remote-ls.json"
   run env FAKE_AGENT_MODE=hang "$RELAY" switch-local ACME-1 "seguí en la Mac"
   [ "$status" -eq 0 ]
   [[ $output == *"iris: trabajo guardado en origin"* ]]

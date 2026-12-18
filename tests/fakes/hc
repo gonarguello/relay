@@ -110,7 +110,9 @@ case $cmd in
           --argjson want "$filter" \
           'select(all($want | to_entries[]; . as $e | $l[$e.key] == $e.value))
            | {address: $a, name: $n, state: $s, cwd: $cwd, agent: (if $app == "" then null else $app end), labels: $l}'
-      done; } | jq -sc '{terminals: .}'
+      done
+      # terminales de otra máquina conectada (hc real las lista como "máquina/tN")
+      if [[ -f $D/remote-ls.json ]]; then cat "$D/remote-ls.json"; fi; } | jq -sc '{terminals: .}'
     ;;
   exec)
     while (($#)); do

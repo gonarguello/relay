@@ -128,6 +128,18 @@ with_telegram() {
   grep -qx 'down down' "$FAKE_HC_DIR/agent.answer"
 }
 
+@test "diálogo nativo nuevo (descripciones y 'Chat about this'): opción y texto libre" {
+  export FAKE_AGENT_MODE=native FAKE_DIALOG=v2
+  id=$(enqueue_ticket)
+  "$W" run-slot 1 &
+  slot=$!
+  wait_for 20 test -f "$RELAY_STATE_DIR/jobs/$id/ask.json"
+  "$W" reply ACME-1 "En euros"
+  wait "$slot"
+  grep -qx 'En euros' "$FAKE_HC_DIR/agent.answer"
+  grep -qx 'down down' "$FAKE_HC_DIR/agent.answer"
+}
+
 @test "respondida en la ventana: se cierra la pregunta y un reply tardío se rechaza" {
   export FAKE_AGENT_MODE=native
   id=$(enqueue_ticket)

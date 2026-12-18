@@ -45,34 +45,35 @@ agent_session_exists() {
 }
 
 # agent_answer_native <terminal> <ask-json> <texto> — responde el diálogo de AskUserQuestion.
-# Lee las opciones numeradas de la pantalla (la última es "Type something else"): si el texto
-# coincide con una opción (o es su número) la elige; si no, va a la última y lo escribe.
+# Lee las opciones numeradas de la pantalla: las respuestas posibles van antes de "Type
+# something" (después puede haber otras, p. ej. "Chat about this"). Si el texto coincide con
+# una opción (o es su número) la elige; si no, va a "Type something" y lo escribe.
 agent_answer_native() {
-  local t=$1 text=$3 screen line n cur=1 target=0 last=0 i want
+  local t=$1 text=$3 screen line n cur=1 target=0 typ=0 i want
   local re='^[[:space:]]*(❯[[:space:]]*)?([0-9]+)\.[[:space:]]+(.*[^[:space:]])[[:space:]]*$'
   local -a labels=()
   screen=$(hc_screen "$t")
   while IFS= read -r line; do
     [[ $line =~ $re ]] || continue
     n=${BASH_REMATCH[2]}
-    if ((n == 1)); then labels=() cur=1; fi   # me quedo con el último bloque numerado
+    if ((n == 1)); then labels=() cur=1 typ=0; fi   # me quedo con el último bloque numerado
     labels[n]=${BASH_REMATCH[3]}
     if [[ -n ${BASH_REMATCH[1]} ]]; then cur=$n; fi
-    last=$n
+    if ((typ == 0)) && [[ ${BASH_REMATCH[3]} == "Type something"* ]]; then typ=$n; fi
   done <<<"$screen"
-  ((last >= 2)) && [[ ${labels[last]} == "Type something"* ]] || return 1
+  ((typ >= 2)) || return 1
   want=$(tr '[:upper:]' '[:lower:]' <<<"${text//[[:space:]]/}")
-  for ((i = 1; i < last; i++)); do
+  for ((i = 1; i < typ; i++)); do
     if [[ $text == "$i" || $want == "$(tr '[:upper:]' '[:lower:]' <<<"${labels[i]//[[:space:]]/}")" ]]; then
       target=$i
       break
     fi
   done
-  ((target)) || target=$last
+  ((target)) || target=$typ
   local -a keys=()
   for ((i = cur; i < target; i++)); do keys+=(down); done
   for ((i = cur; i > target; i--)); do keys+=(up); done
-  if ((target < last)); then
+  if ((target < typ)); then
     hc_keys "$t" "${keys[@]}" enter
   else
     if ((${#keys[@]})); then hc_keys "$t" "${keys[@]}"; fi

@@ -61,17 +61,22 @@ hc_label() {
   _hc label "$t" "$@" >/dev/null
 }
 
-# hc_find_live <label k=v>… → direcciones de terminales vivas con esos labels.
+# `hc ls` lista también las terminales de las otras máquinas conectadas (dirección
+# "máquina/tN"): las funciones de abajo devuelven solo las de esta máquina.
+
+# hc_find_live <label k=v>… → direcciones de terminales vivas de esta máquina con esos labels.
 # (`hc ls` no devuelve los labels: el filtro lo hace hc)
 hc_find_live() {
   local args=(ls --json) l
   for l in "$@"; do args+=(--label "$l"); done
-  _hc "${args[@]}" 2>/dev/null | jq -r '.terminals[]? | select(.state == "live") | .address'
+  _hc "${args[@]}" 2>/dev/null |
+    jq -r '.terminals[]? | select(.state == "live" and (.address | contains("/") | not)) | .address'
 }
 
-# hc_agents_live → "dirección<TAB>app" de las terminales vivas con un agente reconocido por hc.
+# hc_agents_live → "dirección<TAB>app" de las terminales vivas de esta máquina con un agente.
 hc_agents_live() {
-  _hc ls --json 2>/dev/null | jq -r '.terminals[]? | select(.state == "live" and (.agent // "") != "")
+  _hc ls --json 2>/dev/null | jq -r '.terminals[]?
+    | select(.state == "live" and (.agent // "") != "" and (.address | contains("/") | not))
     | "\(.address)\t\(.agent)"'
 }
 

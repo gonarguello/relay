@@ -1,6 +1,6 @@
 # relay — Documento de diseño
 
-> Estado: v0.7 · 2026-12-19 · F0–F5 completadas (F5: PR + review loop con merge) — ver §10.11, §13 y §19.4
+> Estado: v0.8 · 2026-12-19 · F0–F5 completadas; F6 implementada (modo other + relay-poll.timer), falta su E2E con un revisor real — ver §10.11, §13.3, §19
 > Alcance: spec de implementación. Lo que acá no está definido no se implementa sin actualizar este documento.
 
 ## 1. Objetivo
@@ -433,7 +433,7 @@ Local: tab nueva del space local de herdr-app (el de `folder` = raíz del worksp
 ### 10.11 `relay pr <TICKET> [--reviewer <alias>|--self]` — Local
 Un PR por cada repo con la rama del ticket en origin, con links cruzados entre ellos y a la spec. El review loop evalúa el ticket completo (todos sus PRs) contra la spec.
 
-Sin cambios sin commitear ni `relay-wip/<T>` en origin → push → `gh pr create` (título `<T>: <título de spec>`, body = spec + links; labels `relay`, `relay:reviewing`) → self: `enqueue review round=1`; other: `gh pr edit --add-reviewer <handle>`, label `relay:waiting-review`.
+Sin cambios sin commitear ni `relay-wip/<T>` en origin → push → `gh pr create` (título `<T>: <título de spec>`, body = spec + links; labels `relay`, `relay:reviewing`) → self: `enqueue review round=1`; other: pide review a `<handle>` (API REST), label `relay:waiting-review`.
 
 **Implementación (F5):** corre en la Mac y valida todo antes de tocar nada: sin cambios sin commitear en los repos que están en la rama, sin ramas divergidas, sin `relay-wip/<T>` en ningún origin y sin job del ticket en el remoto. Pushea lo adelantado y abre (o reutiliza, si ya hay uno abierto de esa rama) un PR por cada repo cuya rama en origin tenga commits sobre la base. El docs **no** lleva PR: se mergea al final (§13.5). Título `<T>: <título del H1 de la spec>`; body con marcador `<!-- relay ticket=T -->`, link al tracker y a la spec, la lista de todos los PRs del ticket (se reescribe en cada PR después de crearlos) y la spec sin frontmatter. Después `relay-worker review-start` registra el estado en `reviews/<T>.json` y, en modo self, encola `review ROUND=1 PR=repo:n,…`. `gh` siempre con `-R dueño/repo` sacado del origin.
 
@@ -519,6 +519,15 @@ Cada `review`/`fix` es un job de la cola. El reviewer valida con `VALIDATION_LEV
 
 ### 13.3 Modo other (`relay-poll.timer`)
 Cada `POLL_INTERVAL`, PRs con `relay:waiting-review`: `CHANGES_REQUESTED` más nuevo que el último fix → `fix` + re-pedir review; `APPROVED` → `merge()`; más de `MAX_REVIEW_ROUNDS` ciclos → `need_input("rondas agotadas")`.
+
+**Implementación (F6):**
+- **Timer**: `install.sh --node remote --poll` instala `relay-poll.{service,timer}` (systemd `--user`, `OnUnitActiveSec=POLL_INTERVAL`). `relay-worker poll` recorre `reviews/*.json` en `waiting-review` (modo other) o `merging` (auto-merge esperando checks, también en modo self), saltea los tickets con un job activo y al final despierta la cola (red de seguridad).
+- **Quién cuenta**: solo los reviews del `<handle>` asignado (`relay pr --reviewer <alias>` → team.conf), sin distinguir mayúsculas. Los de otras personas no mueven el loop. `seen_at` (inicio del pedido o último ciclo procesado) evita reprocesar un pedido de cambios viejo.
+- **Pedido de cambios** (el último review decisivo de la persona en algún PR es `CHANGES_REQUESTED` posterior a `seen_at`): relay convierte cada comentario suyo desde el último ciclo (cuerpo del review y comentarios en el código, de reviews `CHANGES_REQUESTED` y `COMMENTED`) en un hallazgo `[MAJOR] R<R>-<n>` con el repo, `archivo:línea`, el texto en una línea y el link. Lo escribe en `state/reviews/<T>/review-<R>.md`; el job `fix` lo copia al docs del ticket antes de lanzar al fixer y queda versionado con `fix-<R>.md`. Al terminar el fix, relay publica la respuesta en los PRs, vuelve a pedir review a la persona y pasa a `waiting-review`.
+- **Aprobación**: todos los PRs abiertos tienen como último review decisivo de la persona un `APPROVED` **sobre la punta actual** (`commit_id == headRefOid`); una aprobación anterior al último fix no alcanza. Entonces `merge()` sin pendientes.
+- **Rondas**: en modo other `MAX_REVIEW_ROUNDS` cuenta ciclos de corrección: el pedido de cambios número `max+1` → need-input (`continue` sube `max` y corre ese fix; `merge` manda los comentarios a followup).
+- PR mergeado a mano → se cierra docs como siempre; PR cerrado sin mergear → need-input.
+- **Concurrencia**: `poll`, `relay review` y el cierre de cada job del loop toman un lock por ticket (`locks/review-<T>.lock`; `poll` no espera, saltea).
 
 ### 13.4 `need_input(motivo)`
 Label `relay:need-input`, comentario con el motivo, Telegram con botones:
@@ -637,7 +646,7 @@ iris: 15 GB RAM, 4 cores. `MAX_WORKERS=2` por defecto; review y fix ocupan slot.
 | F3 | Preguntas (`AskUserQuestion` + `relay-ask`), `reply`, park/resume, `relay-bot` + systemd | Pregunta respondida en caliente desde Telegram y desde la Mac; timeout → parked → reply → resume con contexto · ✔ 2026-12-18 · 98 tests (fakes de hc, agente y API de Telegram) + E2E en sandbox (§19.2) |
 | F4 | `switch-remote/local`, `pack-context`, `relay-handover`, WIP | Ida y vuelta Mac↔iris sin perder cambios ni contexto · ✔ 2026-12-18 · 109 tests (dos "máquinas" con hc falsos separados) + E2E real en sandbox (§19.3) |
 | F5 | `relay pr`, loop self, `adversarial-review`, `pr-resolve-comments`, `followup-tickets`, `merge()`, need-input | PR de prueba recorre LGTM, MINOR→tickets, MAJOR→need-input · ✔ 2026-12-19 · 123 tests (gh falso, loop completo con agente falso por rol) + E2E real con GitHub (§19.4) |
-| F6 | Modo other + `relay-poll.timer` | Review humano real dispara fix y merge |
+| F6 | Modo other + `relay-poll.timer` | Review humano real dispara fix y merge · implementada 2026-12-19: 127 tests (reviews de personas en el gh falso), timer activo en iris; falta el E2E con un revisor real |
 | F7 | Hardening: rotación de logs, `relay doctor`, docs de uso | — |
 
 ## 19.1 Aprendizajes de F2 (E2E real)

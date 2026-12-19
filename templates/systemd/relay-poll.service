@@ -1,0 +1,12 @@
+# relay-poll — PRs esperando el review de una persona o el auto-merge (§13.3).
+# Lo instala: ./install.sh --node remote --poll (lo dispara relay-poll.timer)
+[Unit]
+Description=relay-poll (reviews de personas y auto-merge de relay)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={{BIN_DIR}}/relay-worker poll
+Environment="PATH={{PATH}}"
+TimeoutStartSec=600

@@ -18,16 +18,27 @@ lnotify() { notify_push "$1" "${JOB[JOB_ID]:-}" "$(rstate_get "$LT" .workspace)"
 # loop_load <T> — carga el estado del review, el workspace (config desde origin), el ticket
 # y los PRs (LP_REPO/LP_NUM/LP_SLUG).
 loop_load() {
-  local t=$1 root url repo n slug
+  local t=$1 root url repo n slug pair
+  local -a pairs=()
+  local -A urls=()
   LT=$t
   rstate_exists "$t" || die "$t no tiene un review en este nodo (se arranca con relay pr)"
   root=$(ws_root_for "$(rstate_get "$t" .workspace)")
   url=$(rstate_get "$t" .docs_url)
-  if [[ -n $url ]]; then git_fetch_or_die "$root/$(basename "$url" .git)"; fi
+  # en modo other puede que ningún job haya corrido en este nodo: clonar lo que falte
+  if [[ -n $url ]]; then
+    ensure_clone "$root/$(basename "$url" .git)" "$url"
+    git_fetch_or_die "$root/$(basename "$url" .git)"
+  fi
   ws_load "$root"
+  IFS=',' read -ra pairs <<<"$(rstate_get "$t" .repo_urls)"
+  for pair in "${pairs[@]}"; do
+    if [[ $pair == *=* ]]; then urls[${pair%%=*}]=${pair#*=}; fi
+  done
   LP_REPO=() LP_NUM=() LP_SLUG=()
   while read -r repo n; do
     [[ -n $repo && $n =~ ^[0-9]+$ ]] || continue
+    if [[ ! -d $WS_ROOT/$repo/.git && -n ${urls[$repo]:-} ]]; then ensure_clone "$WS_ROOT/$repo" "${urls[$repo]}"; fi
     slug=$(gh_repo_slug "$WS_ROOT/$repo") || die "$repo: no pude obtener el repo de GitHub de su origin"
     LP_REPO+=("$repo") LP_NUM+=("$n") LP_SLUG+=("$slug")
   done < <(rstate_prs "$t")
@@ -85,7 +96,7 @@ need_input() {
   # shellcheck disable=SC2016 # variables de jq
   rstate_update "$t" '.status = "need-input" | .reason = $r | .next = {type: $n, round: ($k | tonumber)}' \
     --arg r "$reason" --arg n "$next" --arg k "$round"
-  loop_labels +relay:need-input -relay:reviewing -relay:merging
+  loop_labels +relay:need-input -relay:reviewing -relay:merging -relay:waiting-review
   tmp=$(mktemp "${TMPDIR:-/tmp}/relay-comment.XXXXXX")
   cat >"$tmp" <<EOF
 <!-- relay-need-input -->
@@ -114,6 +125,8 @@ loop_after() {
     job_log "${JOB[JOB_ID]}" "no hay estado de review de $t: el loop no sigue"
     return 0
   fi
+  st=$(rstate_get "$t" .status)
+  review_lock "$t" || { job_log "${JOB[JOB_ID]}" "el review de $t está ocupado: el loop no sigue"; return 1; }
   st=$(rstate_get "$t" .status)
   if [[ $st == manual || $st == merged ]]; then
     job_log "${JOB[JOB_ID]}" "el review de $t está en '$st': el loop no sigue"
@@ -172,12 +185,25 @@ loop_after_review() {
 }
 
 loop_after_fix() {
-  local r=$1 out t=$LT
-  if ! out=$( (fix_check "$(fix_file "$TK_DOCS" "$t" "$r")" "$(review_file "$TK_DOCS" "$t" "$r")" "$r") 2>&1); then
+  local r=$1 out t=$LT who i
+  if ! out=$( (fix_check "$(fix_file "$TK_DOCS" "$t" "$r")" "$(loop_review_src "$t" "$r")" "$r") 2>&1); then
     need_input "La respuesta al review de la ronda $r no tiene el formato esperado: $(tail -n 1 <<<"$out")" fix "$r"
     return 0
   fi
   loop_post "$(fix_file "$TK_DOCS" "$t" "$r")"
+  if [[ $(rstate_get "$t" .mode) == other ]]; then
+    # modo other: la próxima ronda la decide la persona; se le pide review de nuevo
+    who=$(rstate_get "$t" .reviewer)
+    # shellcheck disable=SC2016
+    rstate_update "$t" '.status = "waiting-review"'
+    loop_labels +relay:waiting-review -relay:reviewing
+    for i in "${!LP_REPO[@]}"; do
+      gh_pr_add_reviewer "${LP_SLUG[$i]}" "${LP_NUM[$i]}" "$who" ||
+        loop_log "no pude pedirle review a @$who en ${LP_REPO[$i]}#${LP_NUM[$i]}"
+    done
+    loop_log "review pedido de nuevo a @$who"
+    return 0
+  fi
   # shellcheck disable=SC2016
   rstate_update "$t" '.status = "reviewing"'
   loop_log "encolado el review de la ronda $((r + 1)): $(loop_enqueue review $((r + 1)))"
@@ -188,6 +214,154 @@ loop_after_followup() {
   f=$(followups_file "$TK_DOCS" "$LT")
   if [[ -f $f ]]; then loop_post "$f"; fi
   loop_finish
+}
+
+# --- modo other: review de una persona (§13.3) -----------------------------------------------
+
+# review_lock <T> [-n] — serializa poll, relay review y el cierre de jobs sobre un mismo ticket.
+# -n: no espera (poll saltea el ticket si está ocupado). review_unlock lo suelta.
+REVIEW_LOCK_FD=''
+review_lock() {
+  local f
+  f="$(relay_state_dir)/locks/review-$1.lock"
+  mkdir -p "${f%/*}"
+  exec {REVIEW_LOCK_FD}>"$f"
+  if [[ ${2:-} == -n ]]; then
+    "${FLOCK_BIN:-flock}" -n "$REVIEW_LOCK_FD"
+  else
+    "${FLOCK_BIN:-flock}" -w 120 "$REVIEW_LOCK_FD"
+  fi
+}
+review_unlock() {
+  if [[ -n $REVIEW_LOCK_FD ]]; then exec {REVIEW_LOCK_FD}>&-; fi
+  REVIEW_LOCK_FD=''
+}
+
+# Los reviews de una persona los escribe relay en el estado (reviews/<T>/review-<R>.md) y el
+# job fix los lleva al docs del ticket, donde quedan versionados con la respuesta.
+human_review_file() { printf '%s/reviews/%s/review-%s.md' "$(relay_state_dir)" "$1" "$2"; }
+
+# loop_review_src <T> <R> → el review de esa ronda: el del docs del ticket, o el generado.
+loop_review_src() {
+  local f
+  f=$(review_file "$TK_DOCS" "$1" "$2")
+  if [[ -n $TK_DOCS && -f $f ]]; then printf '%s' "$f"; else human_review_file "$1" "$2"; fi
+}
+
+# loop_stage_review <T> <R> — antes del fix: copia el review generado al docs del ticket.
+loop_stage_review() {
+  local src dst
+  src=$(human_review_file "$1" "$2")
+  dst=$(review_file "$TK_DOCS" "$1" "$2")
+  [[ -f $src && ! -f $dst ]] || return 0
+  mkdir -p "${dst%/*}"
+  cp "$src" "$dst"
+}
+
+# loop_poll_other — ticket en waiting-review: mira los reviews de la persona en GitHub.
+# Pidió cambios (después del último ciclo) → fix; aprobó la punta de cada PR → merge; si no, espera.
+loop_poll_other() {
+  local t=$LT who seen i view oid revs last lst lat merged=0 approved=0 n=${#LP_REPO[@]}
+  local -a changed=()
+  who=$(rstate_get "$t" .reviewer)
+  seen=$(rstate_get "$t" .seen_at)
+  if [[ -z $who ]]; then
+    need_input "El review no tiene una persona asignada (relay pr --reviewer <alias>)." merge
+    return 0
+  fi
+  for i in "${!LP_REPO[@]}"; do
+    view=$(gh_pr_view "${LP_SLUG[$i]}" "${LP_NUM[$i]}") || { loop_log "no pude leer ${LP_REPO[$i]}#${LP_NUM[$i]}"; return 0; }
+    case $(jq -r .state <<<"$view") in
+      MERGED) merged=$((merged + 1)); continue ;;
+      CLOSED) need_input "El PR ${LP_REPO[$i]}#${LP_NUM[$i]} se cerró sin mergear." merge; return 0 ;;
+    esac
+    oid=$(jq -r '.headRefOid // empty' <<<"$view")
+    revs=$(gh_pr_reviews "${LP_SLUG[$i]}" "${LP_NUM[$i]}") || { loop_log "no pude leer los reviews de ${LP_REPO[$i]}#${LP_NUM[$i]}"; return 0; }
+    last=$(jq -c --arg u "$who" '[.[] | select((.login | ascii_downcase) == ($u | ascii_downcase)
+      and (.state == "APPROVED" or .state == "CHANGES_REQUESTED"))] | sort_by(.submitted_at) | last // empty' <<<"$revs")
+    [[ -n $last ]] || continue
+    lst=$(jq -r .state <<<"$last")
+    lat=$(jq -r .submitted_at <<<"$last")
+    if [[ $lst == CHANGES_REQUESTED && $lat > $seen ]]; then
+      changed+=("$i")
+    elif [[ $lst == APPROVED && -n $oid && $(jq -r .commit_id <<<"$last") == "$oid" ]]; then
+      approved=$((approved + 1))
+    fi
+  done
+  if ((merged == n)); then
+    loop_check_merged
+  elif ((${#changed[@]})); then
+    loop_human_changes "${changed[@]}"
+  elif ((approved + merged == n)); then
+    loop_log "@$who aprobó todos los PRs"
+    lnotify info "👍 @$who aprobó: mergeando"
+    loop_merge
+  fi
+}
+
+# loop_human_changes <índice-de-PR…> — convierte los comentarios de la persona (desde el último
+# ciclo) en un review de relay (cada comentario, un [MAJOR]) y encola el fix.
+loop_human_changes() {
+  local t=$LT who seen new_seen r max f i pr revs rv cm k=0 id
+  who=$(rstate_get "$t" .reviewer)
+  seen=$(rstate_get "$t" .seen_at)
+  new_seen=$seen
+  r=$(rstate_get "$t" .round)
+  r=$((${r:-0} + 1))
+  max=$(rstate_get "$t" .max)
+  f=$(human_review_file "$t" "$r")
+  mkdir -p "${f%/*}"
+  {
+    printf '<!-- relay-review round=%s verdict=CHANGES -->\n' "$r"
+    printf '## Review de @%s · ronda %s/%s\n\n' "$who" "$r" "$max"
+    printf 'Lo escribió una persona en GitHub; relay pasó cada comentario a un hallazgo.\n\n'
+    for i in "$@"; do
+      pr="${LP_REPO[$i]}#${LP_NUM[$i]}"
+      revs=$(gh_pr_reviews "${LP_SLUG[$i]}" "${LP_NUM[$i]}") || continue
+      while IFS= read -r rv; do
+        [[ $(jq -r .submitted_at <<<"$rv") > $new_seen ]] && new_seen=$(jq -r .submitted_at <<<"$rv")
+        if [[ -n $(jq -r '.body | gsub("\\s"; "")' <<<"$rv") ]]; then
+          k=$((k + 1))
+          # shellcheck disable=SC2016 # backticks de markdown
+          printf -- '- [MAJOR] R%s-%s `%s` — %s ([review](%s))\n' "$r" "$k" "$pr" \
+            "$(jq -r .body <<<"$rv" | human_oneline)" "$(jq -r .url <<<"$rv")"
+        fi
+        id=$(jq -r .id <<<"$rv")
+        while IFS= read -r cm; do
+          k=$((k + 1))
+          # shellcheck disable=SC2016 # backticks de markdown
+          printf -- '- [MAJOR] R%s-%s `%s` `%s:%s` — %s ([comentario](%s))\n' "$r" "$k" "$pr" \
+            "$(jq -r .path <<<"$cm")" "$(jq -r '.line // "?"' <<<"$cm")" \
+            "$(jq -r .body <<<"$cm" | human_oneline)" "$(jq -r .url <<<"$cm")"
+        done < <(gh_review_comments "${LP_SLUG[$i]}" "${LP_NUM[$i]}" "$id" | jq -c '.[]')
+      done < <(jq -c --arg u "$who" --arg s "$seen" '.[] | select((.login | ascii_downcase) == ($u | ascii_downcase)
+        and .submitted_at > $s and (.state == "CHANGES_REQUESTED" or .state == "COMMENTED"))' <<<"$revs")
+    done
+    if ((k == 0)); then
+      k=1
+      printf -- '- [MAJOR] R%s-1 — @%s pidió cambios sin comentarios: no hay nada concreto que corregir.\n' "$r" "$who"
+    fi
+  } >"$f"
+  # shellcheck disable=SC2016
+  rstate_update "$t" '.round = ($r | tonumber) | .seen_at = $s | .verdict = "CHANGES"' --arg r "$r" --arg s "$new_seen"
+  if ((r > max)); then
+    need_input "@$who pidió cambios otra vez (ronda $r; el máximo es $max rondas de correcciones)." fix "$r"
+    return 0
+  fi
+  # shellcheck disable=SC2016
+  rstate_update "$t" '.status = "reviewing"'
+  loop_labels +relay:reviewing -relay:waiting-review
+  id=$(loop_enqueue fix "$r")
+  loop_log "@$who pidió cambios ($k comentario(s)): encolado el fix de la ronda $r: $id"
+  lnotify info "👀 @$who pidió cambios ($k comentario(s)): arranco las correcciones (ronda $r/$max)"
+}
+
+# stdin → una línea (sin saltos ni espacios repetidos), hasta 600 caracteres
+human_oneline() {
+  local s
+  s=$(tr '\r\n\t' '   ' | sed -E 's/ +/ /g; s/^ //; s/ $//')
+  if ((${#s} > 600)); then s="${s:0:600}…"; fi
+  printf '%s' "$s"
 }
 
 # --- merge (§13.5) ---------------------------------------------------------------------------

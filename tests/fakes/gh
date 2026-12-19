@@ -3,7 +3,10 @@
 #   prs/<dueño__repo>/<n>.json   comments/<dueño__repo>-<n>-<k>.md   labels.log   calls.log
 # FAKE_GH_MSS        mergeStateStatus de los PRs nuevos (default CLEAN)
 # FAKE_GH_AUTO_WAIT  con --auto el PR queda abierto (esperando checks) en vez de mergearse
-# FAKE_GH_REMOTES    dir de remotes bare: --delete-branch borra la rama ahí (<repo>.git)
+# FAKE_GH_REMOTES    dir de remotes bare: --delete-branch borra la rama ahí (<repo>.git) y
+#                    headRefOid sale de ahí
+# Reviews de personas: .reviews del JSON del PR ([{id, user: {login}, state, submitted_at,
+# commit_id, body, html_url, comments: [{path, line, body, html_url}]}]); los agregan los tests.
 set -euo pipefail
 D=${FAKE_GH_DIR:-${FAKE_HC_DIR:?}/gh}
 mkdir -p "$D/prs" "$D/comments"
@@ -32,12 +35,13 @@ if [[ $area == api ]]; then
   while (($#)); do
     case $1 in
       -X) method=$2; shift 2 ;;
+      --paginate) shift ;;
       -f | -F) fields+=("$2"); shift 2 ;;
       --jq) jqf=$2; shift 2 ;;
       *) path=$1; shift ;;
     esac
   done
-  [[ $path =~ ^repos/([^/]+/[^/]+)/(issues|pulls)/([0-9]+)(/(labels|requested_reviewers)(/(.*))?)?$ ]] ||
+  [[ $path =~ ^repos/([^/]+/[^/]+)/(issues|pulls)/([0-9]+)(/(labels|requested_reviewers|reviews)(/(.*))?)?$ ]] ||
     { echo "fake gh api: ruta no soportada: $path" >&2; exit 2; }
   slug=${BASH_REMATCH[1]} num=${BASH_REMATCH[3]} sub=${BASH_REMATCH[5]} arg=${BASH_REMATCH[7]}
   sd="$D/prs/${slug//\//__}"
@@ -58,10 +62,22 @@ if [[ $area == api ]]; then
       l=$(printf '%b' "${arg//%/\\x}")
       jq -e --arg l "$l" 'any(.labels[]; .name == $l)' "$f" >/dev/null || { echo "HTTP 404: Label does not exist" >&2; exit 1; }
       set_f --arg l "$l" '.labels = (.labels | map(select(.name != $l)))' ;;
-    GET:labels) out=$(jq '.labels' "$f"); if [[ -n $jqf ]]; then jq -r "$jqf" <<<"$out"; else echo "$out"; fi ;;
+    GET:labels) out=$(jq '.labels' "$f") ;;
+    GET:reviews)
+      if [[ -z $arg ]]; then
+        out=$(jq '[.reviews // [] | .[] | del(.comments)]' "$f")
+      elif [[ $arg =~ ^([0-9]+)/comments$ ]]; then
+        out=$(jq --argjson id "${BASH_REMATCH[1]}" '[.reviews // [] | .[] | select(.id == $id) | .comments // [] | .[]]' "$f")
+      else
+        echo "fake gh api: no soportado: $path" >&2; exit 2
+      fi
+      ;;
     POST:requested_reviewers) for kv in "${fields[@]}"; do set_f --arg r "${kv#*=}" '.reviewers += [$r]'; done ;;
     *) echo "fake gh api: no soportado: $method $path" >&2; exit 2 ;;
   esac
+  if [[ $method == GET ]]; then
+    if [[ -n $jqf ]]; then jq -rc "$jqf" <<<"$out"; else echo "$out"; fi
+  fi
   exit 0
 fi
 
@@ -120,7 +136,13 @@ case $area:$cmd in
   pr:view)
     num=$1
     [[ -f $(pr_file "$num") ]] || { echo "no PR $num" >&2; exit 1; }
-    cat "$(pr_file "$num")"
+    # headRefOid: la punta actual de la rama en el remote bare (si sigue ahí)
+    oid=''
+    if [[ -n ${FAKE_GH_REMOTES:-} ]]; then
+      oid=$(git --git-dir="$FAKE_GH_REMOTES/${slug##*/}.git" rev-parse -q --verify \
+        "refs/heads/$(jq -r .headRefName "$(pr_file "$num")")" 2>/dev/null || true)
+    fi
+    jq --arg o "$oid" 'if $o != "" then .headRefOid = $o else . end' "$(pr_file "$num")"
     ;;
   pr:merge)
     num=$1; shift

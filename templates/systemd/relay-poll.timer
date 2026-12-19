@@ -1,0 +1,11 @@
+# relay-poll.timer — corre relay-poll cada POLL_INTERVAL segundos (machine.conf).
+[Unit]
+Description=relay-poll cada {{INTERVAL}} s
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec={{INTERVAL}}s
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

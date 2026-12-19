@@ -78,7 +78,7 @@ relay-worker — cola y ejecución de jobs (nodo remoto)
                                 self encola la ronda 1
   review [--via <canal>] [--by <quién>] [--workspace <ws>] <TICKET> continue|merge|takeover|status
                                 decide un review en need-input (§13.4)
-  poll                          revisa los PRs que esperan auto-merge
+  poll                          PRs esperando el review de una persona o el auto-merge (timer)
 EOF
 }
 
@@ -217,6 +217,7 @@ job_execute() {
   ((${#repos[@]})) || die "no hay ningún repo de código disponible para el ticket"
   job_log "$id" "directorio del ticket: $tdir (repos: ${repos[*]})"
   ticket_locate "$t"
+  if [[ ${JOB[TYPE]} == fix ]]; then loop_stage_review "$t" "${JOB[ROUND]:-0}"; fi
   if [[ ${JOB[RESTORE]:-} == 1 ]]; then
     # viene de otra máquina: aplicar lo que no estaba commiteado (origin/relay-wip/<T>)
     local d res
@@ -577,7 +578,12 @@ job_notify_end() {
     finished)
       case ${JOB[TYPE]} in
         review) text="🔎 review ronda ${JOB[ROUND]:-?}/$(rstate_get "${JOB[TICKET]}" .max)" ;;
-        fix) text="🔧 correcciones de la ronda ${JOB[ROUND]:-?} pusheadas" ;;
+        fix)
+          text="🔧 correcciones de la ronda ${JOB[ROUND]:-?} pusheadas"
+          if [[ $(rstate_get "${JOB[TICKET]}" .mode) == other ]]; then
+            text+="; le pido review de nuevo a @$(rstate_get "${JOB[TICKET]}" .reviewer)"
+          fi
+          ;;
         followup) text="📝 tickets de seguimiento creados" ;;
         *) text="✅ ${JOB[TYPE]} terminado" ;;
       esac
@@ -947,15 +953,21 @@ cmd_review_start() {
   [[ ${P[PR]:-} =~ ^[A-Za-z0-9._-]+:[0-9]+(,[A-Za-z0-9._-]+:[0-9]+)*$ ]] || die "PR inválido: '${P[PR]:-}'"
   queue_init
   [[ -z $(cmd_active "${P[TICKET]}") ]] || die "${P[TICKET]} tiene un job en curso o pendiente"
+  [[ $mode == self || -n $reviewer ]] || die "modo other sin --reviewer"
   st=waiting-review
   if [[ $mode == self ]]; then st=reviewing; fi
+  review_lock "${P[TICKET]}" || die "${P[TICKET]}: el review está ocupado; probá de nuevo"
   rm -f "$(rstate_file "${P[TICKET]}")"
+  rm -rf "$(relay_state_dir)/reviews/${P[TICKET]}"
+  # seen_at: los reviews de la persona anteriores a este pedido ya no cuentan
   # shellcheck disable=SC2016 # variables de jq
   rstate_update "${P[TICKET]}" '{ticket: $t, workspace: $w, branch: $b, docs_url: $d, repo_urls: $u, prs: $p,
       mode: $m, reviewer: $rv, round: 0, max: ($x | tonumber), status: $s, reason: "", pending: [], heads: {},
-      started_at: $now}' \
+      started_at: $now, seen_at: $seen}' \
     --arg t "${P[TICKET]}" --arg w "${P[WORKSPACE]}" --arg b "${P[BRANCH]}" --arg d "${P[DOCS_URL]:-}" \
-    --arg u "${P[REPO_URLS]:-}" --arg p "${P[PR]}" --arg m "$mode" --arg rv "$reviewer" --arg x "$max" --arg s "$st"
+    --arg u "${P[REPO_URLS]:-}" --arg p "${P[PR]}" --arg m "$mode" --arg rv "$reviewer" --arg x "$max" --arg s "$st" \
+    --arg seen "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  review_unlock
   relay_log "review-start ${P[TICKET]} mode=$mode prs=${P[PR]}"
   if [[ $mode == other ]]; then echo waiting-review; return 0; fi
   LT=${P[TICKET]}
@@ -986,8 +998,9 @@ cmd_review() {
   if [[ -n $only_ws && $(tg_ws_key "$(rstate_get "$t" .workspace)") != "$(tg_ws_key "$only_ws")" ]]; then
     die "$t no es de este proyecto"
   fi
-  st=$(rstate_get "$t" .status)
   if [[ $action == status ]]; then jq . "$(rstate_file "$t")"; return 0; fi
+  review_lock "$t" || die "$t: el review está ocupado (lo está procesando otro paso); probá de nuevo"
+  st=$(rstate_get "$t" .status)
   queue_init
   loop_load "$t"
   local who="$via${by:+ por $by}"
@@ -1001,16 +1014,21 @@ cmd_review() {
       case $next in
         fix | review)
           max=$(rstate_get "$t" .max)
-          if [[ $next == fix ]] && ((r + 1 > max)); then
+          # self: después del fix R viene el review R+1; other: max cuenta rondas de correcciones
+          local need=$((r + 1))
+          if [[ $(rstate_get "$t" .mode) == other ]]; then need=$r; fi
+          if [[ $next == fix ]] && ((need > max)); then
             # shellcheck disable=SC2016
-            rstate_update "$t" '.max = ($m | tonumber)' --arg m $((r + 1))
+            rstate_update "$t" '.max = ($m | tonumber)' --arg m "$need"
           fi
           # shellcheck disable=SC2016
           rstate_update "$t" '.status = "reviewing" | .reason = ""'
           loop_labels +relay:reviewing -relay:need-input
           id=$(loop_enqueue "$next" "$r")
           loop_log "continue ($who): $next ronda $r → $id (máx. $(rstate_get "$t" .max) rondas)"
-          if [[ $next == fix ]]; then
+          if [[ $next == fix && $(rstate_get "$t" .mode) == other ]]; then
+            echo "$t: otra ronda — corrijo lo que pidió @$(rstate_get "$t" .reviewer) (ronda $r) y le pido review de nuevo. Te aviso cómo termina."
+          elif [[ $next == fix ]]; then
             echo "$t: otra ronda — primero las correcciones de la ronda $r, después el review $((r + 1)) de $(rstate_get "$t" .max). Te aviso cómo termina."
           else
             echo "$t: reintento el review de la ronda $r. Te aviso cómo termina."
@@ -1030,8 +1048,8 @@ cmd_review() {
       [[ $st == need-input || $st == waiting-review ]] || die "$t ya no espera una decisión: $(review_status_text "$st")"
       [[ -z $(cmd_active "$t") ]] || die "$t tiene un job en curso o pendiente"
       r=$(rstate_get "$t" .round)
-      f=$(review_file "$TK_DOCS" "$t" "${r:-0}")
-      if [[ -n $TK_DOCS && -f $f ]]; then mapfile -t ids < <(review_ids "$f"); fi
+      f=$(loop_review_src "$t" "${r:-0}")
+      if [[ -f $f ]]; then mapfile -t ids < <(review_ids "$f"); fi
       loop_log "merge ($who) con ${#ids[@]} pendiente(s)"
       loop_merge "${ids[@]}"
       review_outcome "$t"
@@ -1048,6 +1066,7 @@ cmd_review() {
       ;;
     *) die "acción inválida: '$action' (continue | merge | takeover | status)" ;;
   esac
+  review_unlock
   if [[ -z ${RELAY_NO_DRAIN:-} ]]; then cmd_drain >/dev/null; fi
 }
 
@@ -1091,18 +1110,30 @@ _cancel_ticket_jobs() {
   JOB=()
 }
 
-# poll — PRs que quedaron esperando auto-merge (F6 suma el modo other).
+# poll — lo corre relay-poll.timer cada POLL_INTERVAL (§13.3): PRs esperando el review de una
+# persona (waiting-review) o el auto-merge (merging). Al final despierta la cola por si quedó
+# algún job sin slot (red de seguridad).
 cmd_poll() {
-  local f t
+  local f t st
   queue_init
   for f in "$(relay_state_dir)"/reviews/*.json; do
     [[ -f $f ]] || continue
-    [[ $(jq -r .status "$f") == merging ]] || continue
+    st=$(jq -r .status "$f")
+    [[ $st == merging || $st == waiting-review ]] || continue
     t=$(jq -r .ticket "$f")
     ticket_valid "$t" || continue
     [[ -z $(cmd_active "$t") ]] || continue
-    (loop_load "$t" && loop_check_merged) || relay_log "poll $t: falló"
+    (
+      review_lock "$t" -n || exit 0
+      st=$(rstate_get "$t" .status)
+      loop_load "$t"
+      case $st in
+        merging) loop_check_merged ;;
+        waiting-review) loop_poll_other ;;
+      esac
+    ) || relay_log "poll $t: falló"
   done
+  if [[ -z ${RELAY_NO_DRAIN:-} ]]; then cmd_drain >/dev/null; fi
 }
 
 cmd_asks() { # [--workspace <ws>]

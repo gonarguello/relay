@@ -40,6 +40,19 @@ rstate() { jq -r "$1" "$RELAY_STATE_DIR/reviews/ACME-1.json"; }
 next_job() { ls "$RELAY_STATE_DIR"/queue/pending/*.job 2>/dev/null | head -1; }
 show() { git --git-dir="$REMOTES/$1.git" show "$2:$3"; }
 
+# gh_review <repo> <n> <login> <estado> <body> [comentarios-json] [commit] — una persona revisa
+# el PR en GitHub (default: sobre la punta actual de la rama). Fechas crecientes en 2099.
+gh_review() {
+  local f=$FAKE_GH_DIR/prs/local__$1/$2.json oid k
+  oid=${7:-$(git --git-dir="$REMOTES/$1.git" rev-parse "refs/heads/$(jq -r .headRefName "$f")")}
+  k=$(($(cat "$FAKE_GH_DIR/review-counter" 2>/dev/null || echo 0) + 1))
+  echo "$k" >"$FAKE_GH_DIR/review-counter"
+  jq --argjson id "$((100 + k))" --arg u "$3" --arg s "$4" --arg b "$5" --argjson c "${6:-[]}" --arg o "$oid" \
+    --arg at "$(printf '2099-01-01T00:%02d:00Z' "$k")" \
+    '.reviews += [{id: $id, user: {login: $u}, state: $s, submitted_at: $at, commit_id: $o, body: $b,
+       html_url: "https://github.com/r/\($id)", comments: $c}]' "$f" >"$f.tmp" && mv "$f.tmp" "$f"
+}
+
 # Ticket implementado en la Mac: rama en docs y api con un commit, listo para PR.
 implemented() {
   "$RELAY" init ACME-1 "${@:-api}" 2>/dev/null
@@ -335,4 +348,102 @@ run_loop() {
   [ "$status" -eq 0 ]
   [[ $(show acme-docs feat/ACME-1 tickets/ACME-1/review/review-1.md) == *"verdict=LGTM"* ]]
   [[ $(git --git-dir="$REMOTES/acme-docs.git" log -1 --format=%s feat/ACME-1) == "docs(ACME-1): review ronda 1 (LGTM)" ]]
+}
+
+# --- modo other (§13.3): review de una persona, detectado por poll ---------------------------
+
+@test "other: la persona pide cambios → fix → se le pide review de nuevo → aprueba → merge" {
+  export RELAY_TELEGRAM_BOT_TOKEN=1:x RELAY_TELEGRAM_CHAT_ID=42 # avisos a notify/ (sin bot)
+  implemented api
+  "$RELAY" pr ACME-1 --reviewer juan 2>/dev/null
+  [ "$(rstate .status)" = waiting-review ]
+  remote "$W" poll
+  [ "$(rstate .status)" = waiting-review ]
+  [ -z "$(next_job)" ]
+  gh_review acme-api 1 juanperez-gh CHANGES_REQUESTED "Falta validar el total" \
+    '[{"path":"src/total.sh","line":12,"body":"esto redondea mal\ncon negativos","html_url":"https://x/c1"}]'
+  remote "$W" poll
+  [ "$(rstate .status)" = reviewing ]
+  [ "$(rstate .round)" = 1 ]
+  [ "$(labels_of acme-api 1)" = "relay,relay:reviewing" ]
+  f=$(next_job)
+  grep -q '^TYPE="fix"$' "$f"
+  grep -q '^ROUND="1"$' "$f"
+  hr=$RELAY_STATE_DIR/reviews/ACME-1/review-1.md
+  grep -q '^- \[MAJOR\] R1-1 `acme-api#1` — Falta validar el total (\[review\](https://github.com/r/101))$' "$hr"
+  grep -q '^- \[MAJOR\] R1-2 `acme-api#1` `src/total.sh:12` — esto redondea mal con negativos (\[comentario\](https://x/c1))$' "$hr"
+  jq -e 'select(.text | test("@juanperez-gh pidió cambios \\(2 comentario"))' "$RELAY_STATE_DIR"/notify/*.json >/dev/null
+  # el fixer responde cada comentario; relay publica la respuesta y vuelve a pedir review
+  run_loop
+  [ "$(rstate .status)" = waiting-review ]
+  [ "$(labels_of acme-api 1)" = "relay,relay:waiting-review" ]
+  [[ $(comments_of acme-api 1) == *"relay-fix round=1"* ]]
+  [ "$(pr_json acme-api 1 | jq '[.reviewers[] | select(. == "juanperez-gh")] | length')" = 2 ]
+  [[ $(show acme-docs feat/ACME-1 tickets/ACME-1/review/review-1.md) == *"Review de @juanperez-gh"* ]]
+  [[ $(show acme-docs feat/ACME-1 tickets/ACME-1/review/fix-1.md) == *"- R1-2 Fixed ("* ]]
+  jq -e 'select(.text | test("le pido review de nuevo a @juanperez-gh"))' "$RELAY_STATE_DIR"/notify/*.json >/dev/null
+  # el pedido de cambios ya procesado no dispara otro fix
+  remote "$W" poll
+  [ "$(rstate .status)" = waiting-review ]
+  [ -z "$(next_job)" ]
+  # aprueba (el login no distingue mayúsculas)
+  gh_review acme-api 1 JuanPerez-GH APPROVED ""
+  remote "$W" poll
+  [ "$(rstate .status)" = merged ]
+  [ "$(pr_json acme-api 1 | jq -r .state)" = MERGED ]
+  [[ $(show acme-docs main tickets/ACME-1/review/fix-1.md) == *"relay-fix round=1"* ]]
+  ! remote_has_branch acme-docs feat/ACME-1
+}
+
+@test "other: solo cuenta la persona asignada; rondas agotadas → need-input; aprobación vieja no vale" {
+  implemented api
+  export RELAY_MAX_REVIEW_ROUNDS=1
+  "$RELAY" pr ACME-1 --reviewer juan 2>/dev/null
+  gh_review acme-api 1 otra-persona CHANGES_REQUESTED "no soy quien revisa"
+  remote "$W" poll
+  [ "$(rstate .status)" = waiting-review ]
+  [ -z "$(next_job)" ]
+  gh_review acme-api 1 juanperez-gh CHANGES_REQUESTED "cambiá X"
+  remote "$W" poll
+  run_loop
+  [ "$(rstate .status)" = waiting-review ]
+  old=$(git --git-dir="$REMOTES/acme-api.git" rev-parse refs/heads/feat/ACME-1~1)
+  gh_review acme-api 1 juanperez-gh CHANGES_REQUESTED "y también Y"
+  remote "$W" poll
+  [ "$(rstate .status)" = need-input ]
+  [ "$(rstate .round)" = 2 ]
+  [ "$(rstate .next.type)" = fix ]
+  [ "$(labels_of acme-api 1)" = "relay,relay:need-input" ]
+  [ -z "$(next_job)" ]
+  run "$RELAY" review ACME-1 continue
+  [ "$status" -eq 0 ]
+  [[ ${lines[-1]} == *"corrijo lo que pidió @juanperez-gh (ronda 2)"* ]]
+  [ "$(rstate .max)" = 2 ]
+  run_loop
+  [ "$(rstate .status)" = waiting-review ]
+  [[ $(show acme-docs feat/ACME-1 tickets/ACME-1/review/fix-2.md) == *"- R2-1 Fixed ("* ]]
+  # una aprobación sobre una punta anterior al último fix no alcanza
+  gh_review acme-api 1 juanperez-gh APPROVED "" '[]' "$old"
+  remote "$W" poll
+  [ "$(rstate .status)" = waiting-review ]
+  gh_review acme-api 1 juanperez-gh APPROVED "dale"
+  remote "$W" poll
+  [ "$(rstate .status)" = merged ]
+}
+
+@test "other: si alguien mergea el PR a mano, poll cierra docs; si lo cierra, need-input" {
+  implemented api
+  "$RELAY" pr ACME-1 --reviewer juan 2>/dev/null
+  f=$FAKE_GH_DIR/prs/local__acme-api/1.json
+  jq '.state = "CLOSED"' "$f" >"$f.tmp" && mv "$f.tmp" "$f"
+  remote "$W" poll
+  [ "$(rstate .status)" = need-input ]
+  [[ $(rstate .reason) == *"se cerró sin mergear"* ]]
+  "$RELAY" pr ACME-1 --reviewer juan 2>/dev/null || true
+  jq '.state = "MERGED"' "$f" >"$f.tmp" && mv "$f.tmp" "$f"
+  "$W" review-start --mode other --max 2 --reviewer juanperez-gh TICKET=ACME-1 WORKSPACE=acme BRANCH=feat/ACME-1 \
+    "DOCS_URL=$REMOTES/acme-docs.git" "PR=acme-api:1" >/dev/null
+  remote "$W" poll
+  [ "$(rstate .status)" = merged ]
+  ! remote_has_branch acme-docs feat/ACME-1
 }

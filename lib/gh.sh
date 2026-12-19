@@ -80,9 +80,24 @@ gh_pr_create() {
   printf '%s' "${out##*/}"
 }
 
-# gh_pr_view <slug> <n> → JSON con number,url,state,mergeStateStatus,labels,headRefName
+# gh_pr_view <slug> <n> → JSON con number,url,state,mergeStateStatus,labels,headRefName,headRefOid
 gh_pr_view() {
-  _gh pr view "$2" -R "$1" --json number,url,state,mergeStateStatus,labels,headRefName 2>/dev/null
+  _gh pr view "$2" -R "$1" --json number,url,state,mergeStateStatus,labels,headRefName,headRefOid 2>/dev/null
+}
+
+# gh_pr_reviews <slug> <n> → JSON [{id, login, state, submitted_at, commit_id, body, url}]
+# (todas las páginas; state: APPROVED | CHANGES_REQUESTED | COMMENTED | DISMISSED | PENDING)
+gh_pr_reviews() {
+  _gh api --paginate "repos/$1/pulls/$2/reviews" \
+    --jq '.[] | {id, login: .user.login, state, submitted_at, commit_id, body: (.body // ""), url: .html_url}' 2>/dev/null |
+    jq -sc .
+}
+
+# gh_review_comments <slug> <n> <review-id> → JSON [{path, line, body, url}] (comentarios en el código)
+gh_review_comments() {
+  _gh api --paginate "repos/$1/pulls/$2/reviews/$3/comments" \
+    --jq '.[] | {path, line: (.line // .original_line), body, url: .html_url}' 2>/dev/null |
+    jq -sc .
 }
 
 # Edición de PRs por la API REST: `gh pr edit` falla en gh viejos (≤ 2.4x) desde que GitHub

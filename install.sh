@@ -19,7 +19,7 @@ source "$RELAY_HOME/lib/agents.sh"
 
 usage() {
   cat <<'EOF'
-Uso: ./install.sh [--node local|remote] [--bin-dir <dir>] [--agents] [--bot] [--check]
+Uso: ./install.sh [--node local|remote] [--bin-dir <dir>] [--agents] [--bot] [--poll] [--check]
        ./install.sh --uninstall [--bin-dir <dir>]
 
   --node       rol de esta máquina (default: local). Se escribe en machine.conf
@@ -30,6 +30,8 @@ Uso: ./install.sh [--node local|remote] [--bin-dir <dir>] [--agents] [--bot] [--
                Hace backup (<archivo>.relay-bak.<fecha>) antes de editar.
   --bot        (solo remoto, Linux) instala y arranca el servicio systemd --user
                relay-bot. Requiere TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID en machine.conf
+  --poll       (solo remoto, Linux) instala y arranca relay-poll.timer: cada POLL_INTERVAL
+               revisa los PRs en review de una persona (modo other) y los auto-merge
   --check      solo verifica dependencias; no modifica nada
   --uninstall  revierte lo que agregó relay (symlinks, skills, confianza). Conserva
                machine.conf, el estado y los backups.
@@ -41,6 +43,7 @@ bin_dir="$HOME/.local/bin"
 check_only=0
 with_agents=0
 with_bot=0
+with_poll=0
 uninstall=0
 while (($#)); do
   case $1 in
@@ -52,12 +55,14 @@ while (($#)); do
     --check) check_only=1; shift ;;
     --agents) with_agents=1; shift ;;
     --bot) with_bot=1; shift ;;
+    --poll) with_poll=1; shift ;;
     --uninstall) uninstall=1; shift ;;
     *) die "argumento inesperado: $1" ;;
   esac
 done
 [[ $node == local || $node == remote ]] || die "--node debe ser local o remote"
 if ((with_bot)) && [[ $node != remote ]]; then die "--bot es solo para el nodo remoto (--node remote)"; fi
+if ((with_poll)) && [[ $node != remote ]]; then die "--poll es solo para el nodo remoto (--node remote)"; fi
 unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 
 # --- desinstalación ---------------------------------------------------------------
@@ -85,6 +90,12 @@ if ((uninstall)); then
           rm -f "$unit_dir/relay-bot.service"
           systemctl --user daemon-reload >/dev/null 2>&1 || true
           log_ok "servicio relay-bot quitado"
+          ;;
+        "systemd relay-poll")
+          systemctl --user disable --now relay-poll.timer >/dev/null 2>&1 || true
+          rm -f "$unit_dir/relay-poll.service" "$unit_dir/relay-poll.timer"
+          systemctl --user daemon-reload >/dev/null 2>&1 || true
+          log_ok "timer relay-poll quitado"
           ;;
       esac
     done <"$manifest"
@@ -210,6 +221,27 @@ if ((with_bot)); then
   fi
   if has_cmd loginctl && [[ $(loginctl show-user "$USER" -p Linger --value 2>/dev/null) != yes ]]; then
     log_warn "sin linger, el bot se detiene al cerrar sesión: sudo loginctl enable-linger $USER"
+  fi
+fi
+
+# --- timer de poll (opcional, remoto) -------------------------------------------------
+if ((with_poll)); then
+  log_head "relay-poll.timer (systemd --user)"
+  has_cmd systemctl || die "no hay systemctl: el timer de poll requiere systemd"
+  config_load_machine
+  interval=$(cfg_int POLL_INTERVAL)
+  ((interval >= 60)) || die "POLL_INTERVAL tiene que ser >= 60 (segundos)"
+  mkdir -p "$unit_dir"
+  render_template "$RELAY_HOME/templates/systemd/relay-poll.service" \
+    BIN_DIR "$(cd "$bin_dir" && pwd -P)" PATH "$PATH" >"$unit_dir/relay-poll.service"
+  render_template "$RELAY_HOME/templates/systemd/relay-poll.timer" INTERVAL "$interval" >"$unit_dir/relay-poll.timer"
+  manifest_add "systemd relay-poll"
+  systemctl --user daemon-reload
+  systemctl --user enable relay-poll.timer >/dev/null 2>&1
+  systemctl --user restart relay-poll.timer
+  log_ok "relay-poll cada ${interval}s (logs: journalctl --user -u relay-poll)"
+  if has_cmd loginctl && [[ $(loginctl show-user "$USER" -p Linger --value 2>/dev/null) != yes ]]; then
+    log_warn "sin linger, el timer se detiene al cerrar sesión: sudo loginctl enable-linger $USER"
   fi
 fi
 

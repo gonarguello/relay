@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 # flock falso (macOS no trae flock): ignora las opciones y el lock, ejecuta el comando.
-while [[ ${1:-} == -* ]]; do shift; done
-shift # archivo de lock
+# `flock [-n] [-w s] <fd>` (lock de un descriptor ya abierto) no hace nada.
+while [[ ${1:-} == -* ]]; do
+  case $1 in -w | -E) shift 2 ;; *) shift ;; esac
+done
+shift # archivo de lock o descriptor
+(($#)) || exit 0
 exec "$@"

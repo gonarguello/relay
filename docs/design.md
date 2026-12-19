@@ -1,6 +1,6 @@
 # relay — Documento de diseño
 
-> Estado: v0.7 · 2026-12-19 · F0–F4 completadas; F5 (PR + review loop) implementada — ver §10.11, §13 y §19
+> Estado: v0.7 · 2026-12-19 · F0–F5 completadas (F5: PR + review loop con merge) — ver §10.11, §13 y §19.4
 > Alcance: spec de implementación. Lo que acá no está definido no se implementa sin actualizar este documento.
 
 ## 1. Objetivo
@@ -636,7 +636,7 @@ iris: 15 GB RAM, 4 cores. `MAX_WORKERS=2` por defecto; review y fix ocupan slot.
 | F2 | `lib/{queue,hc,agents}`, `relay-worker`, `dispatch`, `finish`, `view`, prompts, `relay-protocol`, auto-trust | Un ticket real se implementa en iris y se ve en vivo desde la Mac |
 | F3 | Preguntas (`AskUserQuestion` + `relay-ask`), `reply`, park/resume, `relay-bot` + systemd | Pregunta respondida en caliente desde Telegram y desde la Mac; timeout → parked → reply → resume con contexto · ✔ 2026-12-18 · 98 tests (fakes de hc, agente y API de Telegram) + E2E en sandbox (§19.2) |
 | F4 | `switch-remote/local`, `pack-context`, `relay-handover`, WIP | Ida y vuelta Mac↔iris sin perder cambios ni contexto · ✔ 2026-12-18 · 109 tests (dos "máquinas" con hc falsos separados) + E2E real en sandbox (§19.3) |
-| F5 | `relay pr`, loop self, `adversarial-review`, `pr-resolve-comments`, `followup-tickets`, `merge()`, need-input | PR de prueba recorre LGTM, MINOR→tickets, MAJOR→need-input · implementada 2026-12-19: 123 tests (gh falso, loop completo con agente falso por rol); E2E real pendiente |
+| F5 | `relay pr`, loop self, `adversarial-review`, `pr-resolve-comments`, `followup-tickets`, `merge()`, need-input | PR de prueba recorre LGTM, MINOR→tickets, MAJOR→need-input · ✔ 2026-12-19 · 123 tests (gh falso, loop completo con agente falso por rol) + E2E real con GitHub (§19.4) |
 | F6 | Modo other + `relay-poll.timer` | Review humano real dispara fix y merge |
 | F7 | Hardening: rotación de logs, `relay doctor`, docs de uso | — |
 
@@ -682,6 +682,21 @@ Sandbox `sbx` clonado también en la Mac (origin por ssh a los remotes bare de i
 - **`hc ls` en la Mac lista también las terminales de iris** (`iris/tN`): sin filtrar, `switch-local` creía que ya había un agente local. Las búsquedas de relay ignoran direcciones con `máquina/`.
 - **El diálogo de `AskUserQuestion` cambió** (Claude 2.1.33x en la Mac): descripciones bajo cada opción y una opción "Chat about this" **después** de "Type something". `agent_answer_native` ya no asume que "Type something" es la última.
 - Una vez, iris reportó `blocked (permission)` con bypass activo y se resolvió solo; no se pudo ver cuál era. Pendiente de observar.
+
+## 19.4 Aprendizajes de F5 (E2E con PRs reales)
+
+Repo privado descartable `relay-sbx-app` en GitHub (docs sigue en los remotes de iris: no lleva PR). Reviewer Codex, fixer y tracker Claude, todo en iris:
+
+| Caso | Resultado |
+|---|---|
+| SBX-12, implementación "correcta" | Ronda 1 CHANGES: Codex encontró 3 fallas reales (`sed y///` con tildes depende del locale de la máquina). Fix de Claude, ronda 2 LGTM con 1 MINOR → merge → followup creó SBX-14 → docs a main → limpieza. ~3 min, sin intervención |
+| SBX-13, un criterio incumplido a propósito, `MAX_REVIEW_ROUNDS=1` | Codex marcó ese criterio y 3 problemas más (MAJOR) → need-input con botones → "Mergear + tickets" desde Telegram → merge → 4 hallazgos agrupados por tema en SBX-15/16/17 |
+
+- **`gh pr edit` falla en gh ≤ 2.4x** (iris tiene 2.46) desde que GitHub deprecó Projects classic: labels, body y reviewers se editan por la API REST (`gh api`). El fake de tests hace fallar `pr edit` para que no se vuelva a usar.
+- **Mensajes para humanos**: la primera versión mandaba líneas del log como respuesta a un botón y el merge tardaba ~17 s sin señal, así que el humano volvió a tocar y recibió un error. Ahora el aviso se edita al tocar (sin botones, "→ Mergear + tickets (@usuario). Procesando…"), la respuesta es una sola línea con el resultado y los avisos por paso dicen qué pasó ("🔎 review ronda 1/2 — CHANGES: …", "📝 tickets de seguimiento creados — …").
+- El reviewer tarda < 1 min en tickets chicos; el loop completo con merge, ~3 min.
+- `relay-bot` es un loop de bash: después de actualizar relay en el nodo remoto hay que reiniciar el servicio.
+- Sin probar en real: "Otra ronda" desde Telegram (cubierto por tests), auto-merge con checks requeridos (cubierto por tests; el timer de `poll` llega en F6).
 
 ## 20. Fuera de alcance (v1)
 

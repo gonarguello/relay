@@ -142,3 +142,31 @@ print_table() {
     fi
   done
 }
+
+# proc_reap <VAR=valor> — termina los procesos de este usuario que tienen VAR=valor en su
+# entorno: lo que un agente dejó corriendo al cerrar su terminal (un test colgado, un
+# servidor). Lo lanzado por el agente hereda RELAY_JOB_ID/RELAY_TICKET aunque haga setsid;
+# lo lanzado vía hc no (hc no pasa el entorno). TERM y, a los ~3 s, KILL. Lee /proc (Linux,
+# el nodo remoto); en otros sistemas no hace nada. Imprime cuántos terminó.
+proc_reap() {
+  local kv=$1 d pid i
+  local -a pids=() alive=()
+  if [[ ! -r /proc/self/environ ]]; then echo 0; return 0; fi
+  for d in /proc/[0-9]*; do
+    pid=${d#/proc/}
+    [[ $pid != "$$" && $pid != "$BASHPID" && -O $d ]] || continue
+    if grep -qzxF -- "$kv" "$d/environ" 2>/dev/null; then pids+=("$pid"); fi
+  done
+  if ((${#pids[@]} == 0)); then echo 0; return 0; fi
+  kill -TERM "${pids[@]}" 2>/dev/null || true
+  for ((i = 0; i < 10; i++)); do
+    alive=()
+    for pid in "${pids[@]}"; do
+      if kill -0 "$pid" 2>/dev/null; then alive+=("$pid"); fi
+    done
+    ((${#alive[@]})) || break
+    sleep 0.3
+  done
+  if ((${#alive[@]})); then kill -KILL "${alive[@]}" 2>/dev/null || true; fi
+  echo "${#pids[@]}"
+}

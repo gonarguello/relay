@@ -691,6 +691,7 @@ Sandbox `sbx` clonado también en la Mac (origin por ssh a los remotes bare de i
 - **`hc ls` en la Mac lista también las terminales de iris** (`iris/tN`): sin filtrar, `switch-local` creía que ya había un agente local. Las búsquedas de relay ignoran direcciones con `máquina/`.
 - **El diálogo de `AskUserQuestion` cambió** (Claude 2.1.33x en la Mac): descripciones bajo cada opción y una opción "Chat about this" **después** de "Type something". `agent_answer_native` ya no asume que "Type something" es la última.
 - Una vez, iris reportó `blocked (permission)` con bypass activo y se resolvió solo; no se pudo ver cuál era. Pendiente de observar.
+- **Procesos huérfanos** (visto el 2026-12-19): un `price_tests.sh` que Claude corrió en SBX-11 con un loop infinito sobrevivió al cierre de la terminal en el switch y estuvo ~22 h al 100 % de un núcleo. Desde entonces el worker, al cerrar la terminal de un job (fin, park, switch antes del checkpoint) y antes de lanzar un job nuevo del ticket, termina los procesos del usuario con `RELAY_JOB_ID=<job>` (o `RELAY_TICKET=<T>`) en el entorno (`proc_reap`, `/proc`; TERM y después KILL). El entorno se hereda aunque el agente haga `setsid`; lo lanzado vía `hc` no lo hereda (hc no pasa el entorno), así que los slots y la app no se tocan.
 
 ## 19.4 Aprendizajes de F5 (E2E con PRs reales)
 

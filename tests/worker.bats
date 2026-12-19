@@ -53,6 +53,33 @@ enqueue_ticket() {
   [ -z "$(ls "$RELAY_STATE_DIR/queue/running")" ]
 }
 
+@test "proc_reap termina solo los procesos con VAR=valor en el entorno" {
+  [[ -r /proc/self/environ ]] || skip "sin /proc (solo el nodo remoto, Linux)"
+  source "$RELAY_HOME/lib/common.sh"
+  env RELAY_JOB_ID=jx sleep 300 </dev/null >/dev/null 2>&1 3>&- &
+  a=$!
+  env RELAY_JOB_ID=jy sleep 300 </dev/null >/dev/null 2>&1 3>&- &
+  b=$!
+  sleep 0.3
+  [ "$(proc_reap RELAY_JOB_ID=jx)" = 1 ]
+  sleep 0.2
+  ! kill -0 "$a" 2>/dev/null
+  kill -0 "$b"
+  kill "$b"
+  [ "$(proc_reap RELAY_JOB_ID=nadie)" = 0 ]
+}
+
+@test "al cerrar la terminal del agente, termina lo que dejó corriendo (aunque haga setsid)" {
+  [[ -r /proc/self/environ ]] || skip "sin /proc (solo el nodo remoto, Linux)"
+  id=$(enqueue_ticket)
+  FAKE_AGENT_ORPHAN=1 run "$W" run-slot 1
+  [ "$(cat "$RELAY_STATE_DIR/jobs/$id/result")" = finished ]
+  p=$(cat "$FAKE_HC_DIR/orphan.pid")
+  sleep 0.3
+  ! kill -0 "$p" 2>/dev/null
+  grep -q "terminé 1 proceso(s) que el agente dejó corriendo" "$RELAY_STATE_DIR/jobs/$id/log"
+}
+
 @test "el agente puede tocar varios repos" {
   export FAKE_AGENT_REPOS="acme-api acme-web"
   id=$(enqueue_ticket)

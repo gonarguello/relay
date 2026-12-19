@@ -263,6 +263,7 @@ job_execute() {
     job_log "$id" "cerrando la terminal anterior del ticket ($name)"
     hc_kill_rm "$name"
   fi
+  job_reap "$id" "RELAY_TICKET=$t" "de un job anterior del ticket"
   since=$(date +%s)
   addr=$(hc_run_bg "$name" "$tdir" labels \
     env "RELAY_TICKET=$t" "RELAY_JOB_ID=$id" "RELAY_NODE=$(cfg NODE)" "RELAY_WORKSPACE=$wsname" \
@@ -468,6 +469,14 @@ job_close_terminal() {
   done
   hc_kill_rm "$term"
   job_log "$id" "terminal $term cerrada ($result)"
+  job_reap "$id" "RELAY_JOB_ID=$id" "que el agente dejó corriendo"
+}
+
+# job_reap <job> <VAR=valor> <de dónde> — termina procesos huérfanos del agente y lo registra.
+job_reap() {
+  local n
+  n=$(proc_reap "$2")
+  if ((n > 0)); then job_log "$1" "terminé $n proceso(s) $3"; fi
 }
 
 # --- cambio de máquina (§10.8) ---------------------------------------------------------
@@ -504,6 +513,8 @@ job_switch() {
   fi
   switch_update "$id" checkpoint "guardando el trabajo en origin"
   close_agent_terminal "$term"
+  # antes del checkpoint: que nada del agente siga escribiendo en los worktrees
+  job_reap "$id" "RELAY_JOB_ID=$id" "que el agente dejó corriendo"
   if ! out=$( (ticket_checkpoint local) 2>&1); then
     job_log "$id" "checkpoint falló: $out"
     switch_update "$id" failed "no pude guardar el trabajo: $(tail -n 1 <<<"$out")"

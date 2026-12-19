@@ -24,6 +24,47 @@ mkdir -p "$sd"
 pr_file() { printf '%s/%s.json' "$sd" "$1"; }
 pr_set() { local f; f=$(pr_file "$1"); shift; jq "$@" "$f" >"$f.tmp" && mv "$f.tmp" "$f"; }
 
+if [[ $area == api ]]; then
+  # gh api [-X M] <ruta> [-f k=v | -F k=v | -F k=@archivo]… [--jq …] — subset de la API REST
+  method=GET path='' jqf=''
+  set -- "$cmd" "$@"
+  fields=()
+  while (($#)); do
+    case $1 in
+      -X) method=$2; shift 2 ;;
+      -f | -F) fields+=("$2"); shift 2 ;;
+      --jq) jqf=$2; shift 2 ;;
+      *) path=$1; shift ;;
+    esac
+  done
+  [[ $path =~ ^repos/([^/]+/[^/]+)/(issues|pulls)/([0-9]+)(/(labels|requested_reviewers)(/(.*))?)?$ ]] ||
+    { echo "fake gh api: ruta no soportada: $path" >&2; exit 2; }
+  slug=${BASH_REMATCH[1]} num=${BASH_REMATCH[3]} sub=${BASH_REMATCH[5]} arg=${BASH_REMATCH[7]}
+  sd="$D/prs/${slug//\//__}"
+  f="$sd/$num.json"
+  [[ -f $f ]] || { echo "HTTP 404" >&2; exit 1; }
+  set_f() { jq "$@" "$f" >"$f.tmp" && mv "$f.tmp" "$f"; }
+  case $method:$sub in
+    PATCH:)
+      for kv in "${fields[@]}"; do
+        k=${kv%%=*} v=${kv#*=}
+        if [[ $v == @* ]]; then v=$(cat "${v#@}"); fi
+        set_f --arg k "$k" --arg v "$v" '.[$k] = $v'
+      done
+      ;;
+    POST:labels)
+      for kv in "${fields[@]}"; do set_f --arg l "${kv#*=}" '.labels = ((.labels | map(select(.name != $l))) + [{name: $l}])'; done ;;
+    DELETE:labels)
+      l=$(printf '%b' "${arg//%/\\x}")
+      jq -e --arg l "$l" 'any(.labels[]; .name == $l)' "$f" >/dev/null || { echo "HTTP 404: Label does not exist" >&2; exit 1; }
+      set_f --arg l "$l" '.labels = (.labels | map(select(.name != $l)))' ;;
+    GET:labels) out=$(jq '.labels' "$f"); if [[ -n $jqf ]]; then jq -r "$jqf" <<<"$out"; else echo "$out"; fi ;;
+    POST:requested_reviewers) for kv in "${fields[@]}"; do set_f --arg r "${kv#*=}" '.reviewers += [$r]'; done ;;
+    *) echo "fake gh api: no soportado: $method $path" >&2; exit 2 ;;
+  esac
+  exit 0
+fi
+
 case $area:$cmd in
   label:create) echo "$slug $1" >>"$D/labels.log" ;;
   pr:list)
@@ -66,18 +107,9 @@ case $area:$cmd in
         title: $t, body: $body, labels: $l, reviewers: [], auto: false}' >"$(pr_file "$n")"
     echo "$url"
     ;;
-  pr:edit)
-    num=$1; shift
-    [[ -f $(pr_file "$num") ]] || { echo "no PR $num" >&2; exit 1; }
-    while (($#)); do
-      case $1 in
-        --body-file) pr_set "$num" --arg b "$(cat "$2")" '.body = $b'; shift 2 ;;
-        --add-label) pr_set "$num" --arg l "$2" '.labels = ((.labels | map(select(.name != $l))) + [{name: $l}])'; shift 2 ;;
-        --remove-label) pr_set "$num" --arg l "$2" '.labels = (.labels | map(select(.name != $l)))'; shift 2 ;;
-        --add-reviewer) pr_set "$num" --arg r "$2" '.reviewers += [$r]'; shift 2 ;;
-        *) shift ;;
-      esac
-    done
+  pr:edit) # gh viejo: falla por Projects classic; relay edita por la API REST
+    echo "GraphQL: Projects (classic) is being deprecated (repository.pullRequest.projectCards)" >&2
+    exit 1
     ;;
   pr:comment)
     num=$1; shift

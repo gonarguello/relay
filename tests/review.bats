@@ -128,6 +128,7 @@ run_loop() {
     [[ $b == *"[ACME-1](https://acme.example/browse/ACME-1?a=1&b=2)"* ]]
   done
   [ "$(labels_of acme-api 1)" = "relay,relay:reviewing" ]
+  [[ $output != *"no pude"* ]]
   [[ ${lines[-2]} == https://github.com/local/acme-api/pull/1 && ${lines[-1]} == https://github.com/local/acme-web/pull/2 ]]
   grep -q '^local/acme-api relay:need-input$' "$FAKE_GH_DIR/labels.log"
   [ "$(rstate .prs)" = "acme-api:1,acme-web:2" ]
@@ -229,6 +230,7 @@ run_loop() {
   [ "$(rstate .next.type)" = fix ]
   [ "$(rstate .next.round)" = 2 ]
   [ "$(labels_of acme-api 1)" = "relay,relay:need-input" ]
+  ! grep -q "no pude cambiar los labels" "$RELAY_STATE_DIR"/jobs/*/log
   [[ $(comments_of acme-api 1) == *"relay review ACME-1 continue"* ]]
   [ "$(pr_json acme-api 1 | jq -r .state)" = OPEN ]
   jq -e 'select(.type == "need-input" and .ticket == "ACME-1")' "$RELAY_STATE_DIR"/notify/*.json >/dev/null ||

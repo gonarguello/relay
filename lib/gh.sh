@@ -85,24 +85,32 @@ gh_pr_view() {
   _gh pr view "$2" -R "$1" --json number,url,state,mergeStateStatus,labels,headRefName 2>/dev/null
 }
 
-gh_pr_body() { _gh pr edit "$2" -R "$1" --body-file "$3" >/dev/null; }
+# Edición de PRs por la API REST: `gh pr edit` falla en gh viejos (≤ 2.4x) desde que GitHub
+# deprecó Projects classic (lo consulta siempre). La API anda en cualquier versión.
+gh_pr_body() { _gh api -X PATCH "repos/$1/pulls/$2" -F "body=@$3" >/dev/null; }
 gh_pr_comment() { _gh pr comment "$2" -R "$1" --body-file "$3" >/dev/null; }
 
-# gh_pr_labels <slug> <n> [+label|-label…]
+# gh_pr_labels <slug> <n> [+label|-label…] — quitar un label que no está no es error.
 gh_pr_labels() {
-  local slug=$1 n=$2 l
+  local slug=$1 n=$2 l rc=0
   shift 2
-  local -a args=(pr edit "$n" -R "$slug")
+  local -a add=()
   for l in "$@"; do
     case $l in
-      +*) args+=(--add-label "${l#+}") ;;
-      -*) args+=(--remove-label "${l#-}") ;;
+      +*) add+=(-f "labels[]=${l#+}") ;;
+      -*)
+        if ! _gh api -X DELETE "repos/$slug/issues/$n/labels/$(jq -rn --arg l "${l#-}" '$l | @uri')" >/dev/null 2>&1; then
+          # 404 si el PR no lo tenía: solo es error si sigue puesto
+          if _gh api "repos/$slug/issues/$n/labels" --jq '.[].name' 2>/dev/null | grep -qxF -- "${l#-}"; then rc=1; fi
+        fi
+        ;;
     esac
   done
-  _gh "${args[@]}" >/dev/null 2>&1
+  if ((${#add[@]})); then _gh api -X POST "repos/$slug/issues/$n/labels" "${add[@]}" >/dev/null 2>&1 || rc=1; fi
+  return $rc
 }
 
-gh_pr_add_reviewer() { _gh pr edit "$2" -R "$1" --add-reviewer "$3" >/dev/null; }
+gh_pr_add_reviewer() { _gh api -X POST "repos/$1/pulls/$2/requested_reviewers" -f "reviewers[]=$3" >/dev/null; }
 
 # gh_pr_merge <slug> <n> <squash|merge|rebase> [auto] — borra la rama al mergear.
 gh_pr_merge() {

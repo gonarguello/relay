@@ -1,7 +1,7 @@
 # Jev en relay — casos de uso (análisis, no implementado)
 
-> Estado: ideas · 2026-12-19. Nada de esto está en el plan todavía. Si se adopta, va a
-> `design.md` como fase propia (después de F7).
+> Estado: analizado · 2026-12-19. **Veredicto: casi todo es sobre-ingeniería** (ver la tabla
+> de veredictos al final). Lo que sobrevivió, sin Jev, quedó en `design.md` como F8 (§19.5).
 
 ## Qué es Jev y qué no
 
@@ -150,3 +150,32 @@ typesafe` (vendorizada en un commit fijo, enlazada como las skills de relay, rev
 - ¿Un proyecto de cliente puede mandar código a TypeSafe? ¿Hace falta el endpoint de EE. UU.?
 - Flags reales de esfuerzo de Claude Code (modelo sí: `--model`); Codex: `model_reasoning_effort`.
 - ¿Se cobra el estado una vez por consulta o por pregunta? (cambia el costo del fan-out)
+
+## Veredictos (2026-12-19)
+
+Criterio: ¿agrega algo que Claude y Codex no hagan ya bien, aunque más lento? relay toma
+5–10 decisiones por ticket y en cada una ya corre un agente; las ventajas de Jev (100× más
+barato, 150 ms) pesan con miles de decisiones, no con diez. El ahorro real está en elegir
+un modelo más barato cuando alcanza, y eso se resuelve con reglas.
+
+| Caso | Veredicto | Por qué |
+|---|---|---|
+| Costo por job | **Sí** (sin Jev) | Sin medir no se optimiza nada → F8 |
+| A1 Cobertura de la spec | No | Codex ya revisa criterio por criterio y encontró fallas reales |
+| A2 Tests debilitados | No | Una línea en adversarial-review y, si hace falta, una heurística sobre el diff |
+| A3 Hallazgos válidos | No | El fixer ya verifica y puede responder "Won't fix" |
+| A4 Severidad | No | Otro modelo opinando, con merges en juego |
+| A5 Respuesta del fix | No | La ronda siguiente ya lo verifica |
+| B1 Archivos relevantes | No | Los agentes exploran bien con grep; ver aparte el índice de código |
+| B2/B3 Docs y reviews a incluir | No | Pocos archivos; el agente descarta solo |
+| C1 Router de modelo/esfuerzo | **Tal vez**: mecanismo sí, Jev no | Los niveles valen; el nivel lo elige quien escribe la spec → F8 |
+| C2 Cascada | **Sí** (sin Jev) | Regla: MAJOR o fix fallido → sube un nivel → F8 |
+| C3 Review según riesgo | No con Jev | Patrones de rutas en project.conf, si algún día hace falta |
+| C4 Agente por ticket | No | Defaults por rol |
+| C5 Validación proporcional | No | Igual que C3 |
+| D1 Pantalla del agente | No | hc ya da el estado; lo que se rompió fue contestar el diálogo, no detectarlo |
+| D2 Agente dando vueltas | No | No pasó; si pasa, tope de tiempo o turnos |
+| D3 Triage de fallos | No | Pocos fallos; una persona los mira en segundos |
+| D4 Responder desde la spec | No | Si la spec responde, el agente no debería preguntar |
+| E1/E2 Telegram en lenguaje natural | No | Botones y comandos alcanzan |
+| F Skill de TypeSafe | **Sí, condicionado** | Solo para proyectos que construyan con Jev → F8 opcional |

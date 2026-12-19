@@ -192,6 +192,16 @@ send_notification() { # <archivo> → 0 enviado o descartable, 1 reintentar
       fi
       ((rc != 1)) || return 1
       ;;
+    need-input)
+      base="🛑 $ticket: el review necesita una decisión."$'\n\n'"$text"
+      markup=$(jq -nc --arg t "$ticket" '{inline_keyboard: [
+        [{text: "Otra ronda", callback_data: "r|\($t)|continue"}],
+        [{text: "Mergear + tickets", callback_data: "r|\($t)|merge"}],
+        [{text: "Lo tomo yo", callback_data: "r|\($t)|takeover"}]]}')
+      mid=$(send "$chat" "$base" '' "$markup") || return $(($? == 2 ? 0 : 1))
+      # shellcheck disable=SC2016 # variables de jq
+      msgmap_set '.msgs[$c + ":" + $m] = {review: $t}' --arg c "$chat" --arg m "$mid" --arg t "$ticket"
+      ;;
     error) send "$chat" "⚠️ $ticket: $text" >/dev/null || { (($? == 2)) || return 1; } ;;
     *) send "$chat" "$ticket: $text" >/dev/null || { (($? == 2)) || return 1; } ;;
   esac
@@ -226,6 +236,17 @@ do_reply() { # <ticket> <texto> <ask_id|''> <message_id para contestar>
   fi
 }
 
+do_review() { # <ticket> <acción> <message_id para contestar>
+  local out
+  local -a args=(review --via telegram --by "$U_BY")
+  if [[ -n $U_KEY ]]; then args+=(--workspace "$U_KEY"); fi
+  if out=$("$WORKER" "${args[@]}" "$1" "$2" 2>&1); then
+    send "$U_CHAT" "$(plain <<<"$out" | tail -n 3)" "$3" >/dev/null || true
+  else
+    send "$U_CHAT" "No se pudo: $(plain <<<"$out" | tail -n 3)" "$3" >/dev/null || true
+  fi
+}
+
 bot_help() {
   cat <<'HELP'
 relay-bot
@@ -233,12 +254,13 @@ relay-bot
 /status — jobs en curso y preguntas pendientes
 /reply TICKET texto — responde la pregunta del ticket
 /logs TICKET — últimas líneas de la terminal del agente
+/review TICKET continue|merge|takeover — decide un review que frenó
 /id — tu ID de usuario y el de este chat
 HELP
 }
 
 do_command() { # <texto> <message_id> <from-id>
-  local text=$1 mid=$2 from=$3 cmd rest ticket out term
+  local text=$1 mid=$2 from=$3 cmd rest ticket out term action
   local -a scope=()
   if [[ -n $U_KEY ]]; then scope=(--workspace "$U_KEY"); fi
   cmd=${text%% *}
@@ -257,6 +279,14 @@ do_command() { # <texto> <message_id> <from-id>
       ticket=${rest%% *}
       ticket_valid "$ticket" && [[ $rest == *" "* ]] || { send "$U_CHAT" "Uso: /reply TICKET texto" "$mid" >/dev/null; return 0; }
       do_reply "$ticket" "${rest#* }" '' "$mid"
+      ;;
+    /review)
+      read -r ticket action _ <<<"$rest"
+      if ! ticket_valid "${ticket:-}" || [[ ! ${action:-} =~ ^(continue|merge|takeover)$ ]]; then
+        send "$U_CHAT" "Uso: /review TICKET continue|merge|takeover" "$mid" >/dev/null
+        return 0
+      fi
+      do_review "$ticket" "$action" "$mid"
       ;;
     /logs)
       ticket=${rest%% *}
@@ -296,6 +326,15 @@ handle_update() { # <update-json>
     cbid=$(jq -r '.callback_query.id' <<<"$u")
     mid=$(jq -r '.callback_query.message.message_id | tostring' <<<"$u")
     tg answerCallbackQuery "$(jq -nc --arg i "$cbid" '{callback_query_id: $i}')" >/dev/null || true
+    if [[ $data =~ ^r\|([A-Z][A-Z0-9]+-[0-9]+)\|(continue|merge|takeover)$ ]]; then
+      ticket=${BASH_REMATCH[1]}
+      local action=${BASH_REMATCH[2]}
+      # el botón tiene que estar en el aviso que mandamos a este chat para ese ticket
+      # shellcheck disable=SC2016 # variables de jq
+      [[ $(msgmap_get '.msgs[$k].review' --arg k "$chat:$mid") == "$ticket" ]] || return 0
+      do_review "$ticket" "$action" "$mid"
+      return 0
+    fi
     [[ $data =~ ^a\|(j[0-9TZ]+-[0-9a-f]{4}-[0-9]+)\|([0-9]{1,2})$ ]] || return 0
     ask=${BASH_REMATCH[1]} idx=${BASH_REMATCH[2]}
     # el botón tiene que estar en el mensaje que mandamos a este chat para esa pregunta

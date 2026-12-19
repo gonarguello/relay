@@ -47,7 +47,7 @@ enqueue_ticket() {
   line=$(grep '^acme-1|' "$FAKE_HC_DIR/runs.log")
   [[ $line == "acme-1|$T|"* ]]
   [[ $line == *'"relay.ticket":"ACME-1"'* ]]
-  [[ $line == *"env RELAY_TICKET=ACME-1 RELAY_JOB_ID=$id RELAY_NODE=remote RELAY_WORKSPACE=acme claude --dangerously-skip-permissions --session-id "* ]]
+  [[ $line == *"env RELAY_TICKET=ACME-1 RELAY_JOB_ID=$id RELAY_NODE=remote RELAY_WORKSPACE=acme RELAY_ROLE=implement claude --dangerously-skip-permissions --session-id "* ]]
   [[ $(cat "$RELAY_STATE_DIR/jobs/$id/session_id") =~ ^[0-9a-f-]{36}$ ]]
   grep -q 'código: acme-api, acme-web' "$FAKE_HC_DIR/agent.log"
   [ -z "$(ls "$RELAY_STATE_DIR/queue/running")" ]

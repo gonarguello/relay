@@ -16,6 +16,12 @@ cambios (commits nuevos respecto de la base o archivos sin commitear):
 
 Si una validación falla con `ok`, sale con error sin commitear ni pushear nada:
 corregí y volvé a correrlo.
+
+En el review loop (RELAY_ROLE, lo pone relay):
+  review     no valida ni publica código (el árbol tiene que quedar limpio); exige
+             review/review-<R>.md con el formato de adversarial-review y pushea docs
+  fix        además de lo de `ok`, exige review/fix-<R>.md respondiendo cada hallazgo
+  followup   no toca código; pushea docs (specs nuevas y followups.md)
 EOF
 }
 
@@ -38,13 +44,35 @@ cmd_finish() {
   docs=$TK_DOCS branch=$TK_BRANCH
   local -a code_dirs=("${TK_CODE_DIRS[@]}")
 
+  local role=${RELAY_ROLE:-implement} round=${RELAY_ROUND:-}
+  case $role in
+    implement | resume) ;;
+    review | fix | followup)
+      [[ -n $docs ]] || die "no encontré los docs del ticket en su rama"
+      if [[ $role != followup ]]; then [[ $round =~ ^[0-9]+$ ]] || die "RELAY_ROUND inválido o faltante"; fi
+      ;;
+    *) die "RELAY_ROLE desconocido: $role" ;;
+  esac
+
   local -a touched=()
   for dir in "${code_dirs[@]}"; do
     [[ $(git_current_branch "$dir") == */"$ticket" ]] || die "$(basename "$dir") no está en la rama del ticket"
+    if [[ $role == review || $role == followup ]]; then
+      # el reviewer y los tickets de seguimiento no cambian código
+      git_is_clean "$dir" ||
+        die "$(basename "$dir") tiene cambios sin commitear: en un $role no se modifica código (descartalos y volvé a correr relay finish)"
+      continue
+    fi
     if ticket_repo_touched "$dir"; then touched+=("$dir"); fi
   done
-  if ((${#touched[@]} == 0)); then
+  if ((${#touched[@]} == 0)) && [[ $role != review && $role != followup ]]; then
     log_warn "ningún repo de código tiene cambios para $ticket"
+  fi
+  if [[ $result == finished ]]; then
+    case $role in
+      review) review_check "$(review_file "$docs" "$ticket" "$round")" "$round" ;;
+      fix) fix_check "$(fix_file "$docs" "$ticket" "$round")" "$(review_file "$docs" "$ticket" "$round")" "$round" ;;
+    esac
   fi
 
   # --- 1. validación de todos los repos tocados antes de modificar nada ---
@@ -86,9 +114,19 @@ cmd_finish() {
   # --- 3. docs del ticket ---
   if [[ -n $docs ]]; then
     g "$docs" add -A -- "tickets/$ticket" 2>/dev/null || true
+    # followup: las specs de los tickets de seguimiento nuevos (no toca specs existentes)
+    if [[ $role == followup ]]; then
+      g "$docs" ls-files --others --exclude-standard -- tickets | while IFS= read -r f; do g "$docs" add -- "$f"; done
+    fi
     if [[ -d $docs/ui-prototypes/$ticket ]]; then g "$docs" add -A -- "ui-prototypes/$ticket"; fi
     if ! g "$docs" diff --cached --quiet; then
-      g "$docs" commit -q -m "docs($ticket): actualización ($result)"
+      local msg="docs($ticket): actualización ($result)"
+      case $role in
+        review) msg="docs($ticket): review ronda $round ($(review_verdict "$(review_file "$docs" "$ticket" "$round")" 2>/dev/null || echo "$result"))" ;;
+        fix) msg="docs($ticket): respuesta al review de la ronda $round" ;;
+        followup) msg="docs($ticket): tickets de seguimiento" ;;
+      esac
+      g "$docs" commit -q -m "$msg"
       log_ok "docs: commit de tickets/$ticket"
     fi
     if git_has_origin "$docs"; then

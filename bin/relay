@@ -38,6 +38,8 @@ source "$RELAY_HOME/lib/agents.sh"
 source "$RELAY_HOME/lib/queue.sh"
 # shellcheck source=lib/remote.sh
 source "$RELAY_HOME/lib/remote.sh"
+# shellcheck source=lib/review.sh
+source "$RELAY_HOME/lib/review.sh"
 # shellcheck source=lib/local.sh
 source "$RELAY_HOME/lib/local.sh"
 
@@ -58,6 +60,10 @@ Nodo remoto
   dispatch <TICKET> [agente]  delega la implementación al nodo remoto
   reply <TICKET> "<texto>"    responde la pregunta del agente (en caliente o estacionado)
   view                        muestra los jobs remotos en herdr-app (space relay-<ws>)
+
+PR y review
+  pr [TICKET] [--self|--reviewer <alias>]  abre los PRs del ticket y arranca el review
+  review <TICKET> continue|merge|takeover  decide un review que frenó (need-input)
 
 Cambio de máquina
   switch-remote [TICKET] ["nota"]  handover del agente local, guarda el WIP y sigue en remoto

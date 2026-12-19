@@ -4,7 +4,9 @@
 set -euo pipefail
 printf '%s\n' "$*" >>"${FAKE_HC_DIR:?}/agent.log"
 pwd >>"$FAKE_HC_DIR/agent.cwd"
-case ${FAKE_AGENT_MODE:-ok} in
+mode=${FAKE_AGENT_MODE:-ok}
+if [[ $mode == loop ]]; then mode=${RELAY_ROLE:?}; fi # review loop: el rol del job decide
+case $mode in
   ok)
     for r in ${FAKE_AGENT_REPOS:-acme-api}; do
       (cd "$r" && echo "trabajo de $RELAY_TICKET" >fake-work.txt && git add fake-work.txt &&
@@ -19,7 +21,7 @@ case ${FAKE_AGENT_MODE:-ok} in
     ;;
   ask | native) # pregunta, espera la respuesta (o el pedido de estacionar) y cierra
     T=$FAKE_HC_DIR/terms/${RELAY_TICKET,,}
-    if [[ $FAKE_AGENT_MODE == ask ]]; then
+    if [[ $mode == ask ]]; then
       relay-ask "¿En qué moneda?" ARS USD >>"$FAKE_HC_DIR/agent.ask.out"
       echo '{"state":"done"}' >"$T.status"
     else
@@ -82,6 +84,47 @@ PY2
     done
     cp "acme-docs/tickets/$RELAY_TICKET/handover.md" "$FAKE_HC_DIR/agent.handover" 2>/dev/null || true
     relay finish ok "retomado"
+    ;;
+  review) # escribe el review de la ronda según FAKE_REVIEW_<R>="VEREDICTO[:TAG,TAG…]" y cierra
+    R=${RELAY_ROUND:?}
+    spec_var="FAKE_REVIEW_$R"
+    spec=${!spec_var:-LGTM}
+    verdict=${spec%%:*}
+    f=acme-docs/tickets/$RELAY_TICKET/review/review-$R.md
+    mkdir -p "$(dirname "$f")"
+    { echo "<!-- relay-review round=$R verdict=$verdict -->"
+      echo "## relay review · ronda $R"
+      i=0
+      if [[ $spec == *:* ]]; then
+        IFS=',' read -ra tags <<<"${spec#*:}"
+        for tag in "${tags[@]}"; do
+          i=$((i + 1))
+          echo "- [$tag] R$R-$i \`acme-api/README.md:1\` — hallazgo $i del revisor falso"
+        done
+      fi
+    } >"$f"
+    git -C acme-api status --porcelain >>"$FAKE_HC_DIR/review.status"
+    relay finish ok "$verdict (revisor falso)"
+    ;;
+  fix) # corrige cada MAJOR/MINOR del review con un commit y responde en fix-<R>.md
+    R=${RELAY_ROUND:?}
+    rf=acme-docs/tickets/$RELAY_TICKET/review/review-$R.md
+    ff=acme-docs/tickets/$RELAY_TICKET/review/fix-$R.md
+    echo "<!-- relay-fix round=$R -->" >"$ff"
+    for id in $(grep -oE '^- \[(MAJOR|MINOR)\] R[0-9]+-[0-9]+' "$rf" | awk '{print $3}'); do
+      [[ -n ${FAKE_FIX_SKIP:-} ]] && continue
+      (cd acme-api && echo "fix $id" >>fixes.txt && git add fixes.txt && git commit -q -m "fix($RELAY_TICKET): $id")
+      echo "- $id Fixed ($(git -C acme-api rev-parse --short HEAD)) — corregido por el fixer falso" >>"$ff"
+    done
+    relay finish ok "fixes de la ronda $R" || exit 1
+    ;;
+  followup) # crea un ticket local con los pendientes
+    p=${RELAY_TICKET%-*}
+    mkdir -p "acme-docs/tickets/$p-900"
+    printf '# %s-900 — seguimiento de %s\n' "$p" "$RELAY_TICKET" >"acme-docs/tickets/$p-900/spec.md"
+    printf '## Tickets de seguimiento\n\n- %s-900 — pendientes del review\n' "$p" >"acme-docs/tickets/$RELAY_TICKET/followups.md"
+    printf '%s\n' "$*" >"$FAKE_HC_DIR/followup.prompt"
+    relay finish ok "$p-900"
     ;;
   exit) exit 0 ;;
   hang) exec sleep 300 ;;

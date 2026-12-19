@@ -37,6 +37,10 @@ source "$RELAY_HOME/lib/agents.sh"
 source "$RELAY_HOME/lib/queue.sh"
 # shellcheck source=lib/ask.sh
 source "$RELAY_HOME/lib/ask.sh"
+# shellcheck source=lib/review.sh
+source "$RELAY_HOME/lib/review.sh"
+# shellcheck source=lib/loop.sh
+source "$RELAY_HOME/lib/loop.sh"
 
 export RELAY_CMD=worker
 export NO_COLOR=1   # los logs del worker van a archivos
@@ -68,6 +72,13 @@ relay-worker — cola y ejecución de jobs (nodo remoto)
   switch-status <TICKET>        JSON con el avance del cambio de máquina
   resume-ticket [--agent <a>] <TICKET>
                                 encola un resume con los datos del último job del ticket
+  review-start [--mode self|other] [--max N] [--reviewer <handle>] TICKET=… WORKSPACE=…
+               BRANCH=… DOCS_URL=… REPO_URLS=… PR=repo:n,…
+                                registra el review de los PRs (lo llama relay pr); en modo
+                                self encola la ronda 1
+  review [--via <canal>] [--by <quién>] [--workspace <ws>] <TICKET> continue|merge|takeover|status
+                                decide un review en need-input (§13.4)
+  poll                          revisa los PRs que esperan auto-merge
 EOF
 }
 
@@ -217,7 +228,9 @@ job_execute() {
 
   # 3. agente
   local agent sid='' mode=start prompt reason tdocs="$tdir/$WS_DOCS_NAME/tickets/$t"
-  agent=$(agent_resolve "${JOB[AGENT]:-}" DEFAULT_AGENT)
+  local -a loopv=()
+  agent=$(agent_resolve "${JOB[AGENT]:-}" "$(job_default_agent_key "${JOB[TYPE]}")")
+  if job_is_loop "${JOB[TYPE]}"; then loop_prompt_vars loopv; fi
   agent_load "$agent"
   has_cmd "$AGENT_BIN" || die "$AGENT_BIN no está instalado en este nodo"
   if [[ -n ${JOB[RESUME_SESSION]:-} ]]; then
@@ -235,7 +248,8 @@ job_execute() {
     TICKET "$t" JOB_ID "$id" JOB_REF " (job $id)" BRANCH "$branch" TICKET_DIR "$tdir" \
     DOCS_REPO "$WS_DOCS_NAME" REPOS "$(join_by ', ' "${repos[@]}")" TICKET_DOCS "$tdocs" \
     EXTRA_DOCS "$(ticket_extra_docs)" LAYOUT "$(ticket_layout "$(join_by ', ' "${repos[@]}")")" \
-    REASON "$reason" QUESTION_MODE "$AGENT_QUESTION_MODE" VALIDATION_LEVEL "$(cfg VALIDATION_LEVEL)")
+    REASON "$reason" QUESTION_MODE "$AGENT_QUESTION_MODE" VALIDATION_LEVEL "$(cfg VALIDATION_LEVEL)" \
+    "${loopv[@]}")
 
   local -a argv=() labels=()
   agent_argv "$mode" "$sid" "$prompt" argv
@@ -251,6 +265,7 @@ job_execute() {
   since=$(date +%s)
   addr=$(hc_run_bg "$name" "$tdir" labels \
     env "RELAY_TICKET=$t" "RELAY_JOB_ID=$id" "RELAY_NODE=$(cfg NODE)" "RELAY_WORKSPACE=$wsname" \
+    "RELAY_ROLE=${JOB[TYPE]}" ${JOB[ROUND]:+"RELAY_ROUND=${JOB[ROUND]}"} \
     "${argv[@]}") || die "hc no pudo lanzar el agente"
   local jd
   jd=$(job_dir "$id")
@@ -538,13 +553,28 @@ job_run() {
   queue_complete "$id" "${result:-failed}"
   job_log "$id" "fin: ${result:-failed}"
   job_notify_end "$id" "${result:-failed}"
+  if job_is_loop "${JOB[TYPE]}"; then
+    # el review loop decide el paso siguiente (fix, otra ronda, merge, need-input)
+    (loop_after "${result:-failed}") >>"$jd/log" 2>&1 || job_log "$id" "el review loop falló (ver log)"
+  fi
+}
+
+job_is_loop() { [[ $1 == review || $1 == fix || $1 == followup ]]; }
+
+job_default_agent_key() {
+  case $1 in
+    review) echo DEFAULT_REVIEWER_AGENT ;;
+    fix) echo DEFAULT_FIXER_AGENT ;;
+    followup) echo DEFAULT_TRACKER_AGENT ;;
+    *) echo DEFAULT_AGENT ;;
+  esac
 }
 
 job_notify_end() {
   local id=$1 result=$2 summary='' type=info text
   summary=$(cat "$(job_dir "$id")/summary" 2>/dev/null || true)
   case $result in
-    finished) text="✅ ${JOB[TYPE]} terminado" ;;
+    finished) text="✅ ${JOB[TYPE]}${JOB[ROUND]:+ (ronda ${JOB[ROUND]})} terminado" ;;
     parked) text="⏸ estacionado esperando respuesta" ;;
     switched) text="↔ pasó a la máquina local" ;;
     cancelled) text="cancelado" ;;
@@ -880,6 +910,163 @@ cmd_resume_ticket() {
   if [[ -z ${RELAY_NO_DRAIN:-} ]]; then cmd_drain >/dev/null; fi
 }
 
+# --- review loop (§10.11–§10.12, §13) --------------------------------------------------
+
+# review-start [--mode self|other] [--max N] [--reviewer <handle>] CLAVE=valor…
+cmd_review_start() {
+  local mode=self max='' reviewer='' kv k v id st
+  local -A P=()
+  while (($#)); do
+    case $1 in
+      --mode) mode=${2:-}; shift 2 ;;
+      --max) max=${2:-}; shift 2 ;;
+      --reviewer) reviewer=${2:-}; shift 2 ;;
+      -*) die "opción desconocida: $1" ;;
+      *) break ;;
+    esac
+  done
+  [[ $mode == self || $mode == other ]] || die "modo inválido: $mode"
+  [[ $max =~ ^[1-9][0-9]?$ ]] || die "--max inválido: '$max'"
+  [[ $reviewer =~ ^[A-Za-z0-9-]{0,39}$ ]] || die "reviewer inválido"
+  for kv in "$@"; do
+    k=${kv%%=*} v=${kv#*=}
+    case $k in TICKET | WORKSPACE | BRANCH | DOCS_URL | REPO_URLS | PR) ;; *) die "clave inválida: $k" ;; esac
+    [[ $v =~ $JOB_VALUE_RE ]] || die "valor inválido para $k"
+    P[$k]=$v
+  done
+  ticket_valid "${P[TICKET]:-}" || die "falta TICKET"
+  ws_root_for "${P[WORKSPACE]:-}" >/dev/null
+  [[ -n ${P[BRANCH]:-} ]] || die "falta BRANCH"
+  [[ ${P[PR]:-} =~ ^[A-Za-z0-9._-]+:[0-9]+(,[A-Za-z0-9._-]+:[0-9]+)*$ ]] || die "PR inválido: '${P[PR]:-}'"
+  queue_init
+  [[ -z $(cmd_active "${P[TICKET]}") ]] || die "${P[TICKET]} tiene un job en curso o pendiente"
+  st=waiting-review
+  if [[ $mode == self ]]; then st=reviewing; fi
+  rm -f "$(rstate_file "${P[TICKET]}")"
+  # shellcheck disable=SC2016 # variables de jq
+  rstate_update "${P[TICKET]}" '{ticket: $t, workspace: $w, branch: $b, docs_url: $d, repo_urls: $u, prs: $p,
+      mode: $m, reviewer: $rv, round: 0, max: ($x | tonumber), status: $s, reason: "", pending: [], heads: {},
+      started_at: $now}' \
+    --arg t "${P[TICKET]}" --arg w "${P[WORKSPACE]}" --arg b "${P[BRANCH]}" --arg d "${P[DOCS_URL]:-}" \
+    --arg u "${P[REPO_URLS]:-}" --arg p "${P[PR]}" --arg m "$mode" --arg rv "$reviewer" --arg x "$max" --arg s "$st"
+  relay_log "review-start ${P[TICKET]} mode=$mode prs=${P[PR]}"
+  if [[ $mode == other ]]; then echo waiting-review; return 0; fi
+  LT=${P[TICKET]}
+  id=$(loop_enqueue review 1)
+  job_log "$id" "encolado (review ronda 1/$max de ${P[PR]})"
+  printf '%s\n' "$id"
+  if [[ -z ${RELAY_NO_DRAIN:-} ]]; then cmd_drain >/dev/null; fi
+}
+
+# review [--via c] [--by b] [--workspace ws] <TICKET> continue|merge|takeover|status
+cmd_review() {
+  local via=cli by='' only_ws='' t action st next r max id f
+  local -a ids=()
+  while (($#)); do
+    case $1 in
+      --via) via=${2:-}; shift 2 ;;
+      --by) by=${2:-}; shift 2 ;;
+      --workspace) only_ws=${2:-}; shift 2 ;;
+      -*) die "opción desconocida: $1" ;;
+      *) break ;;
+    esac
+  done
+  t=${1:-} action=${2:-}
+  ticket_valid "$t" || die "uso: relay-worker review <TICKET> continue|merge|takeover|status"
+  [[ $via =~ ^[a-z]{1,16}$ ]] || die "canal inválido"
+  [[ $by =~ ^[@A-Za-z0-9_.:\ -]{0,64}$ ]] || die "autor inválido"
+  rstate_exists "$t" || die "$t no tiene un review en este nodo (se arranca con relay pr)"
+  if [[ -n $only_ws && $(tg_ws_key "$(rstate_get "$t" .workspace)") != "$(tg_ws_key "$only_ws")" ]]; then
+    die "$t no es de este proyecto"
+  fi
+  st=$(rstate_get "$t" .status)
+  if [[ $action == status ]]; then jq . "$(rstate_file "$t")"; return 0; fi
+  queue_init
+  loop_load "$t"
+  local who="$via${by:+ por $by}"
+  case $action in
+    continue)
+      [[ $st == need-input ]] || die "$t no está esperando una decisión (estado: $st)"
+      next=$(rstate_get "$t" .next.type)
+      r=$(rstate_get "$t" .next.round)
+      r=${r:-0}
+      [[ -z $(cmd_active "$t") ]] || die "$t tiene un job en curso o pendiente"
+      case $next in
+        fix | review)
+          max=$(rstate_get "$t" .max)
+          if [[ $next == fix ]] && ((r + 1 > max)); then
+            # shellcheck disable=SC2016
+            rstate_update "$t" '.max = ($m | tonumber)' --arg m $((r + 1))
+          fi
+          # shellcheck disable=SC2016
+          rstate_update "$t" '.status = "reviewing" | .reason = ""'
+          loop_labels +relay:reviewing -relay:need-input
+          id=$(loop_enqueue "$next" "$r")
+          loop_log "continue ($who): $next ronda $r → $id (máx. $(rstate_get "$t" .max) rondas)"
+          log_ok "$t: otra ronda — $next $r ($id)"
+          ;;
+        followup) id=$(loop_enqueue followup "$r"); rstate_update "$t" '.status = "followup"'; log_ok "$t: followup ($id)" ;;
+        merge)
+          mapfile -t ids < <(rstate_get "$t" '.pending[]')
+          loop_merge "${ids[@]}"
+          log_ok "$t: $(rstate_get "$t" .status)"
+          ;;
+        docs) loop_finish; log_ok "$t: $(rstate_get "$t" .status)" ;;
+        *) die "no sé cómo seguir $t (paso: ${next:-?})" ;;
+      esac
+      ;;
+    merge)
+      [[ $st == need-input || $st == waiting-review ]] || die "$t no está esperando una decisión (estado: $st)"
+      [[ -z $(cmd_active "$t") ]] || die "$t tiene un job en curso o pendiente"
+      r=$(rstate_get "$t" .round)
+      f=$(review_file "$TK_DOCS" "$t" "${r:-0}")
+      if [[ -n $TK_DOCS && -f $f ]]; then mapfile -t ids < <(review_ids "$f"); fi
+      loop_log "merge ($who) con ${#ids[@]} pendiente(s)"
+      loop_merge "${ids[@]}"
+      log_ok "$t: $(rstate_get "$t" .status)"
+      ;;
+    takeover)
+      [[ $st != merged ]] || die "$t ya está mergeado"
+      _cancel_ticket_jobs "$t"
+      # shellcheck disable=SC2016
+      rstate_update "$t" '.status = "manual" | .reason = $r' --arg r "lo tomó $who"
+      loop_labels +relay:manual -relay:reviewing -relay:need-input -relay:merging -relay:waiting-review
+      loop_log "takeover ($who): relay deja de seguir los PRs"
+      lnotify info "✋ lo sigue una persona a mano ($who)"
+      log_ok "$t: relay deja de seguir los PRs (label relay:manual)"
+      ;;
+    *) die "acción inválida: '$action' (continue | merge | takeover | status)" ;;
+  esac
+  if [[ -z ${RELAY_NO_DRAIN:-} ]]; then cmd_drain >/dev/null; fi
+}
+
+# Cancela los jobs pendientes del ticket y marca como fallido el que esté corriendo.
+_cancel_ticket_jobs() {
+  local t=$1 f id
+  for f in "$(queue_dir)"/pending/*.job; do
+    [[ -f $f ]] || continue
+    if job_read "$f" && [[ ${JOB[TICKET]} == "$t" ]]; then cmd_cancel "${JOB[JOB_ID]}" 2>/dev/null; fi
+  done
+  JOB=()
+  id=$(_running_job_of "$t")
+  if [[ -n $id ]]; then cmd_cancel "$id" 2>/dev/null; fi
+  JOB=()
+}
+
+# poll — PRs que quedaron esperando auto-merge (F6 suma el modo other).
+cmd_poll() {
+  local f t
+  queue_init
+  for f in "$(relay_state_dir)"/reviews/*.json; do
+    [[ -f $f ]] || continue
+    [[ $(jq -r .status "$f") == merging ]] || continue
+    t=$(jq -r .ticket "$f")
+    ticket_valid "$t" || continue
+    [[ -z $(cmd_active "$t") ]] || continue
+    (loop_load "$t" && loop_check_merged) || relay_log "poll $t: falló"
+  done
+}
+
 cmd_asks() { # [--workspace <ws>]
   local f ws=''
   if [[ ${1:-} == --workspace ]]; then ws=${2:-}; fi
@@ -913,6 +1100,9 @@ main() {
     switch-request) cmd_switch_request "$@" ;;
     switch-status) cmd_switch_status "$@" ;;
     resume-ticket) cmd_resume_ticket "$@" ;;
+    review-start) cmd_review_start "$@" ;;
+    review) cmd_review "$@" ;;
+    poll) cmd_poll "$@" ;;
     *) die "comando desconocido: $cmd (ver relay-worker help)" ;;
   esac
 }

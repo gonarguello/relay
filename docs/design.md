@@ -1,6 +1,6 @@
 # relay — Documento de diseño
 
-> Estado: v0.6 · 2026-12-18 · F0–F4 completadas (F4: cambio de máquina con handover y WIP) — ver §10.7–§11 y §19.3 — ver §10.7–§11 y §19
+> Estado: v0.7 · 2026-12-19 · F0–F4 completadas; F5 (PR + review loop) implementada — ver §10.11, §13 y §19
 > Alcance: spec de implementación. Lo que acá no está definido no se implementa sin actualizar este documento.
 
 ## 1. Objetivo
@@ -91,11 +91,11 @@ relay/
 │   ├── local.sh         # agente y app en la máquina local (switch-*, resume)
 │   ├── hc.sh            # ÚNICO punto de contacto con hc / herdr-app
 │   ├── agents.sh        # carga y valida adaptadores; API común (start/resume/session/trust/answer)
-│   ├── gh.sh            # PRs, labels, comentarios, merge
+│   ├── gh.sh            # PRs, labels, comentarios, merge (siempre con -R dueño/repo)
 │   ├── queue.sh         # jobs, slots, flock
-│   ├── notify.sh        # Telegram (remoto) + log
-│   ├── telegram.sh      # API de Telegram (curl + jq)
-│   └── review.sh        # parseo de hallazgos, veredicto
+│   ├── ask.sh           # preguntas y cola de notificaciones para relay-bot
+│   ├── review.sh        # formato de review/fix, veredicto, estado del loop
+│   └── loop.sh          # review loop en el nodo remoto: después de cada job, need-input, merge
 ├── agents/              # adaptadores: claude.sh, codex.sh (§8.0)
 ├── skills/              # relay-protocol, relay-spec, relay-handover, adversarial-review,
 │                        # pr-resolve-comments, followup-tickets
@@ -190,6 +190,7 @@ flag CLI > `RELAY_*` env > project.conf > machine.conf > default.
 ~/.local/state/relay/
 ├── queue/{pending,running,done}/…job
 ├── locks/slot-<n>.lock
+├── reviews/<T>.json                # review loop (solo remoto): PRs, ronda, máx., estado, próximo paso
 ├── jobs/<jobid>/{status,result,terminal,agent,session_id,summary,repos,log}
 │   ├── ask.json · answer.json      # pregunta pendiente / respuesta en camino
 │   ├── asks/<ask_id>.json          # historial: answered | window | timeout
@@ -202,6 +203,8 @@ flag CLI > `RELAY_*` env > project.conf > machine.conf > default.
 ```
 
 **`.job`** (KEY=VALUE): `JOB_ID, TYPE, WORKSPACE, TICKET, BRANCH, AGENT, DOCS_URL, REPO_URLS (repo=url,repo=url…), ROUND, PR, RESUME_SESSION, RESTORE (1 = aplicar origin/relay-wip/<T>), CREATED_AT, ORIGIN (cli|bot|poll|resume)`. Valores restringidos a `[A-Za-z0-9._:/@+=,~_-]`.
+
+**Labels de GitHub** (los crea `relay pr` en cada repo con `--force`): `relay`, `relay:reviewing`, `relay:waiting-review`, `relay:need-input`, `relay:merging` (auto-merge esperando checks) y `relay:manual` (takeover).
 
 **Labels hc** de toda terminal de relay: `relay=1`, `relay.ticket`, `relay.job`, `relay.role` (`implement|resume|review|fix|followup|app`), `relay.workspace`, y `herdr.space=<id>` si el space existe. Permiten `hc events --label relay=1` y `hc ls` filtrado.
 
@@ -432,8 +435,10 @@ Un PR por cada repo con la rama del ticket en origin, con links cruzados entre e
 
 Sin cambios sin commitear ni `relay-wip/<T>` en origin → push → `gh pr create` (título `<T>: <título de spec>`, body = spec + links; labels `relay`, `relay:reviewing`) → self: `enqueue review round=1`; other: `gh pr edit --add-reviewer <handle>`, label `relay:waiting-review`.
 
+**Implementación (F5):** corre en la Mac y valida todo antes de tocar nada: sin cambios sin commitear en los repos que están en la rama, sin ramas divergidas, sin `relay-wip/<T>` en ningún origin y sin job del ticket en el remoto. Pushea lo adelantado y abre (o reutiliza, si ya hay uno abierto de esa rama) un PR por cada repo cuya rama en origin tenga commits sobre la base. El docs **no** lleva PR: se mergea al final (§13.5). Título `<T>: <título del H1 de la spec>`; body con marcador `<!-- relay ticket=T -->`, link al tracker y a la spec, la lista de todos los PRs del ticket (se reescribe en cada PR después de crearlos) y la spec sin frontmatter. Después `relay-worker review-start` registra el estado en `reviews/<T>.json` y, en modo self, encola `review ROUND=1 PR=repo:n,…`. `gh` siempre con `-R dueño/repo` sacado del origin.
+
 ### 10.12 `relay review <TICKET> continue|merge|takeover`
-Resuelve un PR en `relay:need-input` (§13.4). También desde botones de Telegram.
+Resuelve un PR en `relay:need-input` (§13.4). También desde botones de Telegram (`r|<T>|<acción>`, solo sobre el aviso que mandó el bot a ese chat) y con `/review <T> <acción>`. `relay review <T> status` muestra el estado.
 
 ### 10.13 `relay view [proyecto]` — Mac
 Crea o recupera el space `relay-<proyecto>` @iris y etiqueta los jobs vivos que estén ocultos.
@@ -536,6 +541,16 @@ Skill `followup-tickets`, ejecutada por `DEFAULT_TRACKER_AGENT` (el que tenga el
 ### 13.7 Identidad
 Los agentes usan la cuenta `gh` de iris (la misma del dueño). Sin approve/request-changes en modo self; el veredicto vive en el marcador HTML.
 
+### 13.8 Implementación (F5)
+
+- **Los agentes escriben archivos, relay publica y decide.** El reviewer escribe `tickets/<T>/review/review-<R>.md` y el fixer `fix-<R>.md` en el docs del ticket (versionados). `relay finish` sabe en qué job está (`RELAY_ROLE`, `RELAY_ROUND`, los pone el worker): en `review` exige el formato (§13.1: marcador, IDs `R<R>-<n>`, un BLOCKER exige veredicto BLOCKER, un MAJOR prohíbe LGTM), no valida ni publica código y rechaza cambios en los repos; en `fix` exige una respuesta por cada MAJOR/MINOR además de validar y pushear como siempre; en `followup` no toca código. Los errores de formato le llegan al agente, que corrige y reintenta. Al cerrar el job, el worker publica el archivo como comentario en todos los PRs del ticket y sigue el algoritmo de §13.2. El veredicto lo calcula relay con los tags (manda sobre el marcador).
+- **Agentes por rol**: `review` → `DEFAULT_REVIEWER_AGENT`, `fix` → `DEFAULT_FIXER_AGENT`, `followup` → `DEFAULT_TRACKER_AGENT`. Sesión nueva en cada job; el prompt apunta a los reviews y fixes anteriores.
+- **Orden del cierre**: merge de los PRs de código → (si hay pendientes o `TRACKER_DONE_STATUS`) job `followup` → merge de la rama de docs a la base → limpieza. El followup va **después** del merge de código (la transición del tracker ocurre con el código ya mergeado) y antes del de docs, así las specs de los tickets nuevos viajan en el mismo merge. Con `TRACKER=none` los tickets de seguimiento usan IDs locales (`<PREFIJO>-<n>`, el siguiente libre en `tickets/`).
+- **Merge de código**: por PR según `mergeStateStatus`: `CLEAN|UNSTABLE|HAS_HOOKS` → merge directo; `DIRTY` → need-input (conflictos); otro (checks pendientes) → `--auto`, y si el repo no lo admite, directo. Si quedó esperando checks: label `relay:merging` y `relay-worker poll` lo termina cuando GitHub mergea (F6 lo pone en un timer). Antes de mergear se guarda la punta de cada rama (`heads`) para la limpieza.
+- **Merge de docs**: desde un worktree temporal desapegado en `origin/<base>` (`merge --no-ff` + `push HEAD:<base>`, un reintento si la base se movió); nunca toca el checkout del clon. Después borra la rama de docs en origin.
+- **Limpieza**: borra cada worktree de `.worktrees/<T>/` que esté limpio y su rama local solo si su punta está en la base o es la que se mergeó; si no, la deja y lo registra.
+- **need-input** guarda el próximo paso (`next = {type: review|fix|merge|followup|docs, round}`): `continue` lo ejecuta (si es un fix después de la última ronda, sube `max` en uno), `merge` mergea con **todos** los hallazgos de la última ronda como pendientes, `takeover` cancela los jobs del ticket, pone `relay:manual` y el loop no sigue más. Un job del loop que termina `failed`/`parked`, un archivo mal formado o un error de gh también terminan en need-input.
+
 ## 14. Bot de Telegram (`relay-bot`, iris)
 
 - Dos loops en un servicio `systemd --user` (`Restart=always`):
@@ -556,7 +571,7 @@ Los agentes usan la cuenta `gh` de iris (la misma del dueño). Sin approve/reque
 
 Mensajes salientes: pregunta (con opciones), listo para probar, mergeado, need-input, job fallido, `blocked` no reconocido, turno terminado sin `relay finish`.
 
-**Implementación (F3):** la salida no lee `hc events`: el worker ya detecta todo, así que escribe cada notificación en `notify/` y el loop de salida del bot las envía y borra (reintenta si no hay red; descarta si Telegram rechaza). Una pregunta sale con un botón por opción (`callback_data = a|<ask_id>|<i>`); `bot/msgmap.json` asocia el mensaje con la pregunta para aceptar *replies* y para editarlo cuando se resuelve ("→ respondida (telegram): …", "→ respondida en la ventana", "→ sin respuesta: estacionado"). El token viaja a curl en un archivo de config (`-K`), nunca en argv. Comandos v1: `/status`, `/reply`, `/logs`, `/help`; `/dispatch`, `/review` y `/sync` quedan para F5/F7. Setup: `relay-bot chat-id` (muestra quién le escribió al bot), `relay-bot test`, `./install.sh --node remote --bot` (unidad `systemd --user`, `Restart=always`).
+**Implementación (F3):** la salida no lee `hc events`: el worker ya detecta todo, así que escribe cada notificación en `notify/` y el loop de salida del bot las envía y borra (reintenta si no hay red; descarta si Telegram rechaza). Una pregunta sale con un botón por opción (`callback_data = a|<ask_id>|<i>`); `bot/msgmap.json` asocia el mensaje con la pregunta para aceptar *replies* y para editarlo cuando se resuelve ("→ respondida (telegram): …", "→ respondida en la ventana", "→ sin respuesta: estacionado"). El token viaja a curl en un archivo de config (`-K`), nunca en argv. Comandos v1: `/status`, `/reply`, `/logs`, `/help`, `/review` (F5); `/dispatch` y `/sync` quedan para F7. El aviso de need-input sale con tres botones (Otra ronda · Mergear + tickets · Lo tomo yo). Setup: `relay-bot chat-id` (muestra quién le escribió al bot), `relay-bot test`, `./install.sh --node remote --bot` (unidad `systemd --user`, `Restart=always`).
 
 ## 15. Skills
 
@@ -621,7 +636,7 @@ iris: 15 GB RAM, 4 cores. `MAX_WORKERS=2` por defecto; review y fix ocupan slot.
 | F2 | `lib/{queue,hc,agents}`, `relay-worker`, `dispatch`, `finish`, `view`, prompts, `relay-protocol`, auto-trust | Un ticket real se implementa en iris y se ve en vivo desde la Mac |
 | F3 | Preguntas (`AskUserQuestion` + `relay-ask`), `reply`, park/resume, `relay-bot` + systemd | Pregunta respondida en caliente desde Telegram y desde la Mac; timeout → parked → reply → resume con contexto · ✔ 2026-12-18 · 98 tests (fakes de hc, agente y API de Telegram) + E2E en sandbox (§19.2) |
 | F4 | `switch-remote/local`, `pack-context`, `relay-handover`, WIP | Ida y vuelta Mac↔iris sin perder cambios ni contexto · ✔ 2026-12-18 · 109 tests (dos "máquinas" con hc falsos separados) + E2E real en sandbox (§19.3) |
-| F5 | `relay pr`, loop self, `adversarial-review`, `pr-resolve-comments`, `followup-tickets`, `merge()`, need-input | PR de prueba recorre LGTM, MINOR→tickets, MAJOR→need-input |
+| F5 | `relay pr`, loop self, `adversarial-review`, `pr-resolve-comments`, `followup-tickets`, `merge()`, need-input | PR de prueba recorre LGTM, MINOR→tickets, MAJOR→need-input · implementada 2026-12-19: 124 tests (gh falso, loop completo con agente falso por rol); E2E real pendiente |
 | F6 | Modo other + `relay-poll.timer` | Review humano real dispara fix y merge |
 | F7 | Hardening: rotación de logs, `relay doctor`, docs de uso | — |
 

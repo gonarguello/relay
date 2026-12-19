@@ -168,3 +168,25 @@ sent_texts() { grep '^sendMessage ' "$FAKE_TG_DIR/calls.log" | sed 's/^sendMessa
   "$B" poll
   [[ $(sent_texts) == *"ACME-1: ¿En qué moneda?"* ]]
 }
+
+@test "need-input: aviso con botones; el botón y /review llegan a relay-worker review" {
+  push_notification need-input "Después de 2 ronda(s) quedan [MAJOR] pendientes: R2-1."
+  "$B" flush
+  body=$(grep '^sendMessage ' "$FAKE_TG_DIR/calls.log" | sed 's/^sendMessage //')
+  [[ $(jq -r .text <<<"$body") == "🛑 ACME-1: el review necesita una decisión."*"R2-1."* ]]
+  [ "$(jq -c '[.reply_markup.inline_keyboard[][0].callback_data]' <<<"$body")" = '["r|ACME-1|continue","r|ACME-1|merge","r|ACME-1|takeover"]' ]
+  # un botón de review sobre un mensaje que no es el aviso se ignora
+  updates '[{"update_id":20,"callback_query":{"id":"cb","from":{"id":42},"data":"r|ACME-1|merge","message":{"message_id":999,"chat":{"id":42}}}}]'
+  "$B" poll
+  [ "$(grep -c '^sendMessage ' "$FAKE_TG_DIR/calls.log")" = 1 ]
+  # el botón del aviso llama a relay-worker review (acá no hay review: el error vuelve al chat)
+  updates '[{"update_id":21,"callback_query":{"id":"cb","from":{"id":42},"data":"r|ACME-1|merge","message":{"message_id":101,"chat":{"id":42}}}}]'
+  "$B" poll
+  [[ $(sent_texts | tail -1) == "No se pudo: ACME-1 no tiene un review en este nodo"* ]]
+  updates '[{"update_id":22,"message":{"message_id":600,"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/review ACME-1 borrar"}}]'
+  "$B" poll
+  [[ $(sent_texts | tail -1) == "Uso: /review TICKET continue|merge|takeover" ]]
+  updates '[{"update_id":23,"message":{"message_id":601,"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/review ACME-1 takeover"}}]'
+  "$B" poll
+  [[ $(sent_texts | tail -1) == "No se pudo: ACME-1 no tiene un review"* ]]
+}

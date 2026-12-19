@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# gh falso para tests. Estado en $FAKE_GH_DIR (default $FAKE_HC_DIR/gh):
+#   prs/<dueño__repo>/<n>.json   comments/<dueño__repo>-<n>-<k>.md   labels.log   calls.log
+# FAKE_GH_MSS        mergeStateStatus de los PRs nuevos (default CLEAN)
+# FAKE_GH_AUTO_WAIT  con --auto el PR queda abierto (esperando checks) en vez de mergearse
+# FAKE_GH_REMOTES    dir de remotes bare: --delete-branch borra la rama ahí (<repo>.git)
+set -euo pipefail
+D=${FAKE_GH_DIR:-${FAKE_HC_DIR:?}/gh}
+mkdir -p "$D/prs" "$D/comments"
+printf '%s\n' "$*" >>"$D/calls.log"
+
+slug='' num='' args=()
+area=$1 cmd=${2:-}
+shift 2 || shift
+while (($#)); do
+  case $1 in
+    -R) slug=$2; shift 2 ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+set -- "${args[@]}"
+sd="$D/prs/${slug//\//__}"
+mkdir -p "$sd"
+pr_file() { printf '%s/%s.json' "$sd" "$1"; }
+pr_set() { local f; f=$(pr_file "$1"); shift; jq "$@" "$f" >"$f.tmp" && mv "$f.tmp" "$f"; }
+
+case $area:$cmd in
+  label:create) echo "$slug $1" >>"$D/labels.log" ;;
+  pr:list)
+    head='' state=all
+    while (($#)); do
+      case $1 in
+        --head) head=$2; shift 2 ;;
+        --state) state=$2; shift 2 ;;
+        --json | --limit | --jq) shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    shopt -s nullglob
+    files=("$sd"/*.json)
+    if ((${#files[@]})); then
+      jq -s --arg h "$head" --arg s "$state" \
+        '[.[] | select(($h == "" or .headRefName == $h) and ($s == "all" or (.state | ascii_downcase) == $s))]' "${files[@]}"
+    else
+      echo '[]'
+    fi
+    ;;
+  pr:create)
+    base='' head='' title='' body='' labels='[]'
+    while (($#)); do
+      case $1 in
+        --base) base=$2; shift 2 ;;
+        --head) head=$2; shift 2 ;;
+        --title) title=$2; shift 2 ;;
+        --body-file) body=$(cat "$2"); shift 2 ;;
+        --label) labels=$(jq -c --arg l "$2" '. + [{name: $l}]' <<<"$labels"); shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    [[ -z ${FAKE_GH_FAIL_CREATE:-} ]] || { echo "pull request create failed" >&2; exit 1; }
+    n=$(( $(cat "$D/counter" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$D/counter"
+    url="https://github.com/$slug/pull/$n"
+    jq -n --argjson n "$n" --arg u "$url" --arg b "$base" --arg h "$head" --arg t "$title" --arg body "$body" \
+      --argjson l "$labels" --arg m "${FAKE_GH_MSS:-CLEAN}" \
+      '{number: $n, url: $u, state: "OPEN", mergeStateStatus: $m, baseRefName: $b, headRefName: $h,
+        title: $t, body: $body, labels: $l, reviewers: [], auto: false}' >"$(pr_file "$n")"
+    echo "$url"
+    ;;
+  pr:edit)
+    num=$1; shift
+    [[ -f $(pr_file "$num") ]] || { echo "no PR $num" >&2; exit 1; }
+    while (($#)); do
+      case $1 in
+        --body-file) pr_set "$num" --arg b "$(cat "$2")" '.body = $b'; shift 2 ;;
+        --add-label) pr_set "$num" --arg l "$2" '.labels = ((.labels | map(select(.name != $l))) + [{name: $l}])'; shift 2 ;;
+        --remove-label) pr_set "$num" --arg l "$2" '.labels = (.labels | map(select(.name != $l)))'; shift 2 ;;
+        --add-reviewer) pr_set "$num" --arg r "$2" '.reviewers += [$r]'; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    ;;
+  pr:comment)
+    num=$1; shift
+    [[ $1 == --body-file ]] || exit 2
+    k=$(ls "$D/comments" | grep -c "^${slug//\//__}-$num-" || true)
+    cp "$2" "$D/comments/${slug//\//__}-$num-$((k + 1)).md"
+    ;;
+  pr:view)
+    num=$1
+    [[ -f $(pr_file "$num") ]] || { echo "no PR $num" >&2; exit 1; }
+    cat "$(pr_file "$num")"
+    ;;
+  pr:merge)
+    num=$1; shift
+    auto=0 del=0
+    for a in "$@"; do
+      case $a in --auto) auto=1 ;; --delete-branch) del=1 ;; esac
+    done
+    [[ -z ${FAKE_GH_MERGE_FAIL:-} ]] || { echo "GraphQL: merge failed" >&2; exit 1; }
+    if ((auto)) && [[ -n ${FAKE_GH_AUTO_WAIT:-} ]]; then
+      pr_set "$num" '.auto = true'
+      exit 0
+    fi
+    pr_set "$num" '.state = "MERGED"'
+    head=$(jq -r .headRefName "$(pr_file "$num")")
+    if ((del)) && [[ -n ${FAKE_GH_REMOTES:-} ]]; then
+      git --git-dir="$FAKE_GH_REMOTES/${slug##*/}.git" branch -q -D "$head" 2>/dev/null || true
+    fi
+    ;;
+  *) echo "fake gh: no soportado: $area $cmd" >&2; exit 2 ;;
+esac

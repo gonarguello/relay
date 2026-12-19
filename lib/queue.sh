@@ -6,7 +6,7 @@ if [[ -n ${_RELAY_QUEUE_LOADED:-} ]]; then return 0; fi
 _RELAY_QUEUE_LOADED=1
 
 JOB_KEYS=(JOB_ID TYPE WORKSPACE TICKET BRANCH AGENT DOCS_URL REPO_URLS ROUND PR RESUME_SESSION RESTORE ORIGIN CREATED_AT)
-JOB_TYPES=(implement resume)   # F5 suma review, fix, followup
+JOB_TYPES=(implement resume review fix followup)
 # Valores admitidos: sin espacios, comillas ni metacaracteres de shell.
 JOB_VALUE_RE='^[A-Za-z0-9._:/@+=,~_-]*$'
 

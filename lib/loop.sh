@@ -277,7 +277,7 @@ loop_finish() {
   rstate_update "$t" '.status = "merged" | .reason = ""'
   links=$(loop_links | cut -d' ' -f2 | paste -sd' ' -)
   loop_log "mergeado: $links"
-  lnotify info "✅ mergeado — $links"
+  lnotify info "✅ mergeado: $links (docs incluidos)"
 }
 
 # loop_docs_merge — mergea la rama de docs del ticket a la base desde un worktree temporal

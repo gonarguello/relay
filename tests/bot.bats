@@ -183,6 +183,11 @@ sent_texts() { grep '^sendMessage ' "$FAKE_TG_DIR/calls.log" | sed 's/^sendMessa
   updates '[{"update_id":21,"callback_query":{"id":"cb","from":{"id":42},"data":"r|ACME-1|merge","message":{"message_id":101,"chat":{"id":42}}}}]'
   "$B" poll
   [[ $(sent_texts | tail -1) == "No se pudo: ACME-1 no tiene un review en este nodo"* ]]
+  # el aviso quedó sin botones y con la elección, para que no se toque dos veces
+  edit=$(grep '^editMessageText ' "$FAKE_TG_DIR/calls.log" | tail -1 | sed 's/^editMessageText //')
+  [ "$(jq -r .message_id <<<"$edit")" = 101 ]
+  [[ $(jq -r .text <<<"$edit") == "🛑 ACME-1: el review necesita una decisión."*"→ Mergear + tickets (id:42). Procesando…" ]]
+  [ "$(jq -r '.reply_markup // "none"' <<<"$edit")" = none ]
   updates '[{"update_id":22,"message":{"message_id":600,"chat":{"id":42,"type":"private"},"from":{"id":42},"text":"/review ACME-1 borrar"}}]'
   "$B" poll
   [[ $(sent_texts | tail -1) == "Uso: /review TICKET continue|merge|takeover" ]]

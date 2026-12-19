@@ -255,7 +255,11 @@ run_loop() {
   [[ $(rstate .reason) == *"[BLOCKER]"* ]]
   run "$RELAY" review ACME-1 merge
   [ "$status" -eq 0 ]
+  [[ ${lines[-1]} == "ACME-1: PRs mergeados. Ahora creo los tickets de seguimiento con los 2 hallazgo(s) pendiente(s); te aviso al terminar." ]]
   [ "$(pr_json acme-api 1 | jq -r .state)" = MERGED ]
+  run "$RELAY" review ACME-1 merge # segundo toque
+  [ "$status" -ne 0 ]
+  [[ $output == *"ACME-1 ya no espera una decisión: ya se mergeó y se están creando los tickets de seguimiento"* ]]
   [ "$(rstate '.pending | join(",")')" = "R1-1,R1-2" ]
   run_loop
   [ "$(rstate .status)" = merged ]
@@ -275,7 +279,7 @@ run_loop() {
   [ "$(rstate .status)" = manual ]
   [ "$(labels_of acme-api 1)" = "relay,relay:manual" ]
   run "$RELAY" review ACME-1 continue
-  [[ $output == *"no está esperando una decisión"* ]]
+  [[ $output == *"ya no espera una decisión: lo sigue una persona a mano"* ]]
 }
 
 @test "loop: auto-merge esperando checks → poll lo termina cuando GitHub mergea" {

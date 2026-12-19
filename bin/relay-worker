@@ -574,7 +574,14 @@ job_notify_end() {
   local id=$1 result=$2 summary='' type=info text
   summary=$(cat "$(job_dir "$id")/summary" 2>/dev/null || true)
   case $result in
-    finished) text="✅ ${JOB[TYPE]}${JOB[ROUND]:+ (ronda ${JOB[ROUND]})} terminado" ;;
+    finished)
+      case ${JOB[TYPE]} in
+        review) text="🔎 review ronda ${JOB[ROUND]:-?}/$(rstate_get "${JOB[TICKET]}" .max)" ;;
+        fix) text="🔧 correcciones de la ronda ${JOB[ROUND]:-?} pusheadas" ;;
+        followup) text="📝 tickets de seguimiento creados" ;;
+        *) text="✅ ${JOB[TYPE]} terminado" ;;
+      esac
+      ;;
     parked) text="⏸ estacionado esperando respuesta" ;;
     switched) text="↔ pasó a la máquina local" ;;
     cancelled) text="cancelado" ;;
@@ -986,7 +993,7 @@ cmd_review() {
   local who="$via${by:+ por $by}"
   case $action in
     continue)
-      [[ $st == need-input ]] || die "$t no está esperando una decisión (estado: $st)"
+      [[ $st == need-input ]] || die "$t ya no espera una decisión: $(review_status_text "$st")"
       next=$(rstate_get "$t" .next.type)
       r=$(rstate_get "$t" .next.round)
       r=${r:-0}
@@ -1003,27 +1010,31 @@ cmd_review() {
           loop_labels +relay:reviewing -relay:need-input
           id=$(loop_enqueue "$next" "$r")
           loop_log "continue ($who): $next ronda $r → $id (máx. $(rstate_get "$t" .max) rondas)"
-          log_ok "$t: otra ronda — $next $r ($id)"
+          if [[ $next == fix ]]; then
+            echo "$t: otra ronda — primero las correcciones de la ronda $r, después el review $((r + 1)) de $(rstate_get "$t" .max). Te aviso cómo termina."
+          else
+            echo "$t: reintento el review de la ronda $r. Te aviso cómo termina."
+          fi
           ;;
-        followup) id=$(loop_enqueue followup "$r"); rstate_update "$t" '.status = "followup"'; log_ok "$t: followup ($id)" ;;
+        followup) id=$(loop_enqueue followup "$r"); rstate_update "$t" '.status = "followup"'; review_outcome "$t" ;;
         merge)
           mapfile -t ids < <(rstate_get "$t" '.pending[]')
           loop_merge "${ids[@]}"
-          log_ok "$t: $(rstate_get "$t" .status)"
+          review_outcome "$t"
           ;;
-        docs) loop_finish; log_ok "$t: $(rstate_get "$t" .status)" ;;
+        docs) loop_finish; review_outcome "$t" ;;
         *) die "no sé cómo seguir $t (paso: ${next:-?})" ;;
       esac
       ;;
     merge)
-      [[ $st == need-input || $st == waiting-review ]] || die "$t no está esperando una decisión (estado: $st)"
+      [[ $st == need-input || $st == waiting-review ]] || die "$t ya no espera una decisión: $(review_status_text "$st")"
       [[ -z $(cmd_active "$t") ]] || die "$t tiene un job en curso o pendiente"
       r=$(rstate_get "$t" .round)
       f=$(review_file "$TK_DOCS" "$t" "${r:-0}")
       if [[ -n $TK_DOCS && -f $f ]]; then mapfile -t ids < <(review_ids "$f"); fi
       loop_log "merge ($who) con ${#ids[@]} pendiente(s)"
       loop_merge "${ids[@]}"
-      log_ok "$t: $(rstate_get "$t" .status)"
+      review_outcome "$t"
       ;;
     takeover)
       [[ $st != merged ]] || die "$t ya está mergeado"
@@ -1033,11 +1044,38 @@ cmd_review() {
       loop_labels +relay:manual -relay:reviewing -relay:need-input -relay:merging -relay:waiting-review
       loop_log "takeover ($who): relay deja de seguir los PRs"
       lnotify info "✋ lo sigue una persona a mano ($who)"
-      log_ok "$t: relay deja de seguir los PRs (label relay:manual)"
+      echo "$t: listo, lo seguís vos. relay ya no toca los PRs (label relay:manual)."
       ;;
     *) die "acción inválida: '$action' (continue | merge | takeover | status)" ;;
   esac
   if [[ -z ${RELAY_NO_DRAIN:-} ]]; then cmd_drain >/dev/null; fi
+}
+
+# review_status_text <estado> → qué está pasando, para humanos
+review_status_text() {
+  case $1 in
+    reviewing) echo "está en review" ;;
+    waiting-review) echo "espera el review de una persona" ;;
+    need-input) echo "espera una decisión" ;;
+    merging) echo "se está mergeando (esperando checks)" ;;
+    followup) echo "ya se mergeó y se están creando los tickets de seguimiento" ;;
+    merged) echo "ya está mergeado" ;;
+    manual) echo "lo sigue una persona a mano" ;;
+    *) echo "estado $1" ;;
+  esac
+}
+
+# review_outcome <T> — una línea (stdout) con el resultado de merge/continue para el humano.
+review_outcome() {
+  local t=$1 n
+  n=$(rstate_get "$t" '.pending | length')
+  case $(rstate_get "$t" .status) in
+    followup) echo "$t: PRs mergeados. Ahora creo los tickets de seguimiento con los ${n:-0} hallazgo(s) pendiente(s); te aviso al terminar." ;;
+    merged) echo "$t: mergeado." ;;
+    merging) echo "$t: auto-merge activado; se mergea cuando pasen los checks." ;;
+    need-input) echo "$t: no se pudo mergear: $(rstate_get "$t" .reason)" ;;
+    *) echo "$t: $(review_status_text "$(rstate_get "$t" .status)")" ;;
+  esac
 }
 
 # Cancela los jobs pendientes del ticket y marca como fallido el que esté corriendo.

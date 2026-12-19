@@ -61,9 +61,14 @@ cmd_init() {
       die "$name ya tiene la rama $existing para $ticket pero docs no; revisalo a mano"
     fi
   done
-  if git_path_exists_at "$docs" "origin/$base" "tickets/$ticket" ||
+  # un ticket de seguimiento (followup) ya tiene su spec en la base: se reusa
+  local reuse=0
+  if git_path_exists_at "$docs" "origin/$base" "tickets/$ticket/spec.md" ||
+    git_path_exists_at "$docs" "$base" "tickets/$ticket/spec.md"; then
+    reuse=1
+  elif git_path_exists_at "$docs" "origin/$base" "tickets/$ticket" ||
     git_path_exists_at "$docs" "$base" "tickets/$ticket"; then
-    die "tickets/$ticket ya existe en $base de $WS_DOCS_NAME"
+    die "tickets/$ticket ya existe en $base de $WS_DOCS_NAME (sin spec.md)"
   fi
 
   # --- ejecución ----------------------------------------------------------------
@@ -77,26 +82,34 @@ cmd_init() {
   else
     repos_md='- (a definir)'
   fi
-  mkdir -p "$spec_dir"
-  render_template "$(ws_template spec.md)" \
-    TICKET "$ticket" \
-    BRANCH "$branch" \
-    PROJECT "$(cfg PROJECT "$WS_NAME")" \
-    DATE "$(date +%Y-%m-%d)" \
-    TRACKER "$(cfg TRACKER)" \
-    TRACKER_URL "${tracker_url:-—}" \
-    REPOS "$repos_md" \
-    >"$spec_dir/spec.md"
-  g "$docs" add "tickets/$ticket/spec.md"
-  g "$docs" commit -q -m "docs($ticket): spec inicial"
-  log_ok "$WS_DOCS_NAME: rama $branch con tickets/$ticket/spec.md"
+  if ((reuse)); then
+    log_ok "$WS_DOCS_NAME: rama $branch con la spec que ya estaba en $base (tickets/$ticket/spec.md)"
+  else
+    mkdir -p "$spec_dir"
+    render_template "$(ws_template spec.md)" \
+      TICKET "$ticket" \
+      BRANCH "$branch" \
+      PROJECT "$(cfg PROJECT "$WS_NAME")" \
+      DATE "$(date +%Y-%m-%d)" \
+      TRACKER "$(cfg TRACKER)" \
+      TRACKER_URL "${tracker_url:-—}" \
+      REPOS "$repos_md" \
+      >"$spec_dir/spec.md"
+    g "$docs" add "tickets/$ticket/spec.md"
+    g "$docs" commit -q -m "docs($ticket): spec inicial"
+    log_ok "$WS_DOCS_NAME: rama $branch con tickets/$ticket/spec.md"
+  fi
 
   for name in "${repos[@]}"; do
     git_switch_ticket_branch "$WS_ROOT/$name" "$branch"
   done
 
   relay_log "init $ticket branch=$branch repos=${repos[*]:-}"
-  log_info "siguiente paso: completá la spec con tu agente (skill relay-spec): $spec_dir/spec.md"
+  if ((reuse)); then
+    log_info "siguiente paso: revisá la spec (es de un ticket de seguimiento) y despachalo: $spec_dir/spec.md"
+  else
+    log_info "siguiente paso: completá la spec con tu agente (skill relay-spec): $spec_dir/spec.md"
+  fi
   if ((${#repos[@]} == 0)); then
     log_info "cuando el plan esté listo: relay branch $ticket <repo…>"
   fi

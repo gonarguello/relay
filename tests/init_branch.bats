@@ -26,6 +26,26 @@ setup() {
   [ "$(git -C "$WS/acme-docs" log -1 --format=%s)" = "docs(ACME-12): spec inicial" ]
 }
 
+@test "init reusa la spec de un ticket de seguimiento que ya está en la base" {
+  mkdir -p "$WS/acme-docs/tickets/ACME-30"
+  printf '# ACME-30 — seguimiento\n' >"$WS/acme-docs/tickets/ACME-30/spec.md"
+  git -C "$WS/acme-docs" add tickets && git -C "$WS/acme-docs" commit -q -m "docs: followup ACME-30"
+  git -C "$WS/acme-docs" push -q origin main 2>/dev/null
+  run "$RELAY" init ACME-30 api
+  [ "$status" -eq 0 ]
+  [[ $output == *"con la spec que ya estaba en main"* ]]
+  [ "$(current_branch "$WS/acme-docs")" = feat/ACME-30 ]
+  [ "$(current_branch "$WS/acme-api")" = feat/ACME-30 ]
+  [ "$(cat "$WS/acme-docs/tickets/ACME-30/spec.md")" = "# ACME-30 — seguimiento" ]
+  # una carpeta sin spec sigue siendo un error
+  git -C "$WS/acme-docs" checkout -q main
+  mkdir -p "$WS/acme-docs/tickets/ACME-31" && touch "$WS/acme-docs/tickets/ACME-31/notas.md"
+  git -C "$WS/acme-docs" add tickets && git -C "$WS/acme-docs" commit -q -m "docs: ACME-31"
+  run "$RELAY" init ACME-31
+  [ "$status" -ne 0 ]
+  [[ $output == *"sin spec.md"* ]]
+}
+
 @test "init respeta --type y valida contra BRANCH_TYPES" {
   run "$RELAY" init ACME-13 --type fix
   [ "$status" -eq 0 ]

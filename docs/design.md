@@ -648,7 +648,7 @@ iris: 15 GB RAM, 4 cores. `MAX_WORKERS=2` por defecto; review y fix ocupan slot.
 | F5 | `relay pr`, loop self, `adversarial-review`, `pr-resolve-comments`, `followup-tickets`, `merge()`, need-input | PR de prueba recorre LGTM, MINOR→tickets, MAJOR→need-input · ✔ 2026-12-19 · 123 tests (gh falso, loop completo con agente falso por rol) + E2E real con GitHub (§19.4) |
 | F6 | Modo other + `relay-poll.timer` | Review humano real dispara fix y merge · implementada 2026-12-19: 127 tests (reviews de personas en el gh falso), timer activo en iris; falta el E2E con un revisor real |
 | F7 | Hardening: rotación de logs, `relay doctor`, docs de uso | — |
-| F8 | Economía: costo por job, niveles de modelo/esfuerzo, cascada (§19.5) | Cada job registra tokens, costo y nivel; un ticket marcado `effort: low` corre con el nivel barato y escala solo si el review encuentra MAJOR o el fix falla |
+| F8 | Economía: costo por job, niveles de modelo/esfuerzo, cascada, experimento de índice de código (§19.5) | Cada job registra tokens, costo y nivel; un ticket marcado `effort: low` corre con el nivel barato y escala solo si el review encuentra MAJOR o el fix falla |
 
 ## 19.1 Aprendizajes de F2 (E2E real)
 
@@ -720,6 +720,7 @@ Surgió del análisis de Jev (`docs/jev.md`): casi todo lo que Jev podría decid
 1. **Costo por job**: `jobs/<id>/usage.json` con tokens de entrada/salida/caché, costo estimado, modelo y nivel. Claude: `usage` de la sesión JSONL; Codex: contadores del rollout. `relay status` y el aviso de fin muestran el costo del ticket (por rol: implement, review, fix, followup). Es la base para decidir todo lo demás.
 2. **Niveles de modelo y esfuerzo**: `TIER_<nivel>_<agente>` en `project.conf` (p. ej. `TIER_low_claude="--model sonnet"`, `TIER_high_codex="-c model_reasoning_effort=high"`), que el adaptador suma a `AGENT_EXTRA_ARGS`. El nivel lo elige el humano: `effort: low|normal|high` en el frontmatter de la spec o `relay dispatch <T> --tier <nivel>`; default por rol (`DEFAULT_TIER_<rol>`). Sin configurar, todo queda como hoy.
 3. **Cascada por reglas**: si el review de la ronda R tiene MAJOR/BLOCKER o un fix termina `failed`, el siguiente job del ticket sube un nivel (tope `high`). El nivel actual vive en `reviews/<T>.json`. Determinística, sin modelo que la decida.
-4. Opcional: la skill `typesafe-ai` para proyectos que construyan con Jev (`install.sh --agents --with typesafe`, vendorizada en un commit fijo, revertible).
+4. **Experimento: índice de código** (`docs/code-index.md`): codebase-memory-mcp como integración opcional (`install.sh --agents --with codebase-memory`, `CODE_INDEX=cbm`), un índice efímero por worktree del ticket y `detect_changes` en el prompt del reviewer. Se mide con tickets pareados (con y sin índice) usando el costo por job; se queda solo si baja el costo sin empeorar los reviews.
+5. Opcional: la skill `typesafe-ai` para proyectos que construyan con Jev (`install.sh --agents --with typesafe`, vendorizada en un commit fijo, revertible).
 
 Descartado por ahora (sobre-ingeniería): verificación, selección de contexto, ruteo y operación con Jev (veredictos en `docs/jev.md`). Se reconsidera si el costo por job muestra un gasto que estas reglas no resuelven.

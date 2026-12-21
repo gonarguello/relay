@@ -101,8 +101,8 @@ relay setup
 
 Es un asistente, como el instalador:
 
-1. **Repos:** cuáles de los que están al lado del docs son del proyecto, sus alias
-   (`relay init T api`) y la rama base.
+1. **Repos:** cuáles de los que están al lado del docs son del proyecto, y la rama base. No
+   hace falta decir en qué repos se trabaja cada ticket: el agente los ve todos y decide.
 2. **Validación de cada repo:** sugiere el comando según lo que encuentra (`package.json` con
    `lint`/`typecheck`/`test`, `Makefile` con `check`/`test`, `go.mod`, `Cargo.toml`,
    `pyproject.toml`…). Enter acepta, `-` no valida.
@@ -122,7 +122,7 @@ la config con lo detectado y no commitea.
 
 | Clave | Para qué |
 |---|---|
-| `REPOS` | `repo:alias` de cada repo de código (`"acme-api:api acme-web:web"`) |
+| `REPOS` | repos de código del proyecto, con un nombre corto para la config (`"acme-api:api acme-web:web"`) |
 | `BASE_BRANCH`, `BRANCH_TYPES` | rama base y tipos de rama (`feat fix`) |
 | `VALIDATE_MINIMAL`, `VALIDATE_STANDARD`, `VALIDATE_FULL` (o `VALIDATE_<NIVEL>_<alias>`) | comandos que `relay finish ok` corre antes de pushear. Sin ellos no se valida nada |
 | `START_CMD`, `START_MODE`, `STOP_CMD` | levantar y bajar la app al cambiar de máquina |
@@ -139,7 +139,6 @@ la config con lo detectado y no commitea.
 
 ```sh
 relay init ACME-12            # rama feat/ACME-12 en docs con tickets/ACME-12/spec.md
-relay init ACME-12 api        # además la rama en acme-api
 ```
 
 Escribí la spec (contexto, alcance, criterios de aceptación verificables) y commiteala en la

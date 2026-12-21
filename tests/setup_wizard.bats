@@ -18,11 +18,11 @@ setup() {
 
 origin_conf() { git -C "$WS/acme-docs" fetch -q && git -C "$WS/acme-docs" show "origin/main:.relay/$1"; }
 
-@test "asistente: repos, alias, validación sugerida, app, review de una persona, Jira y commit" {
+@test "asistente: repos, validación sugerida, app, review de una persona, Jira y commit" {
   cd "$WS"
-  # todos · alias · base · api (sugerido) · web (sugerido) · app · persona · @ana-dev · fin ·
+  # todos · base · api (sugerido) · web (sugerido) · app · persona · @ana-dev · fin ·
   # Jira · URL · clave · estado · commit
-  run "$RELAY" setup <<<$'\n\n\n\n\nnpm run dev\n2\nana-dev\n\n1\nhttps://acme.atlassian.net/\nACME\nDone\n\n'
+  run "$RELAY" setup <<<$'\n\n\n\nnpm run dev\n2\nana-dev\n\n1\nhttps://acme.atlassian.net/\nACME\nDone\n\n'
   [ "$status" -eq 0 ]
   [[ $output == *"Docs: acme-docs · código: acme-api acme-web"* ]]
   [[ $output == *"relay pr <TICKET> --reviewer ana-dev"* ]]
@@ -55,8 +55,8 @@ origin_conf() { git -C "$WS/acme-docs" fetch -q && git -C "$WS/acme-docs" show "
 @test "asistente con docs en otra rama: commitea en la rama base sin tocar el checkout" {
   git -C "$WS/acme-docs" checkout -q -b task/ACME-9
   cd "$WS"
-  # todos · alias · base · api: no validar · web · sin app · agentes · sin personas · sin tracker · commit
-  run "$RELAY" setup <<<$'\n\n\n-\n\n\n1\n\n3\n\n'
+  # todos · base · api: no validar · web · sin app · agentes · sin personas · sin tracker · commit
+  run "$RELAY" setup <<<$'\n\n-\n\n\n1\n\n3\n\n'
   [ "$status" -eq 0 ]
   [ "$(current_branch "$WS/acme-docs")" = task/ACME-9 ]
   [ ! -e "$WS/acme-docs/.relay" ]
@@ -84,7 +84,7 @@ origin_conf() { git -C "$WS/acme-docs" fetch -q && git -C "$WS/acme-docs" show "
   printf 'TELEGRAM_BOT_TOKEN=123:abc_DEF\nTELEGRAM_CHAT_ID=42\n' >"$RELAY_CONFIG_DIR/machine.conf"
   chmod 600 "$RELAY_CONFIG_DIR/machine.conf"
   # la config del proyecto ya está en origin
-  cd "$WS" && "$RELAY" setup <<<$'\n\n\n\n\n\n1\n\n3\n\n' >/dev/null 2>&1
+  cd "$WS" && "$RELAY" setup <<<$'\n\n\n\n\n1\n\n3\n\n\n' >/dev/null 2>&1
 
   (cd "$WS" && "$RELAY" setup --telegram <<<$'s\n' >"$TEST_ROOT/setup.out" 2>&1) &
   pid=$!

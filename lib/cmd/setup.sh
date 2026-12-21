@@ -10,7 +10,7 @@ Uso: relay setup [--docs <dir>] [--yes] [--force] [--telegram]
 Configura la carpeta actual (la que contiene <proyecto>-docs y los repos de código) como
 workspace de relay. Con una terminal pregunta paso a paso:
 
-  - qué repos son del proyecto y sus alias, y la rama base
+  - qué repos son del proyecto y la rama base
   - cómo se valida cada repo antes de pushear (sugiere según package.json, Makefile, …)
   - cómo se levanta la app, quién revisa los PRs (agentes o personas) y el tracker
   - si los avisos del proyecto van a un grupo de Telegram (lo vincula en el server)
@@ -195,13 +195,9 @@ _setup_wizard() {
     done
     ((${#repos[@]})) || die "el proyecto necesita al menos un repo de código"
   fi
+  # alias = nombre corto del repo para la config (VALIDATE_STANDARD_<alias>): no se pregunta,
+  # el agente decide qué repos toca. Se conserva el que ya tenía; si no, el nombre sin <x>-.
   for name in "${repos[@]}"; do aliases+=("${old_alias[$name]:-$(_setup_alias "$name" "$prefix")}"); done
-  while :; do
-    ui_input "Alias para los comandos (relay init T <alias>), en ese orden" "${aliases[*]}" '^[a-z0-9_]+( [a-z0-9_]+)*$'
-    read -ra aliases <<<"$REPLY"
-    ((${#aliases[@]} == ${#repos[@]})) && break
-    ui_note "tienen que ser ${#repos[@]} alias, uno por repo"
-  done
   base=$(cfg BASE_BRANCH)
   [[ $existed == 1 ]] || base=$(_setup_base "$docs")
   ui_input "Rama base" "$base" '^[A-Za-z0-9._/-]+$'

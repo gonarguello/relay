@@ -129,5 +129,6 @@ case $cmd in
     done
     exec "$@"
     ;;
+  machine) cat "$D/machines.json" 2>/dev/null || echo '{"machines":[]}' ;;
   *) echo "fake hc: comando no soportado: $cmd" >&2; exit 2 ;;
 esac

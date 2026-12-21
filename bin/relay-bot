@@ -358,12 +358,59 @@ do_command() { # <texto> <message_id> <from-id>
   esac
 }
 
+# pair_group <chat> <from> <código> <título> — vincula un grupo a un proyecto con el código que
+# generó relay setup (relay-worker tg-pair). Solo el dueño del bot, y antes de que venza.
+pair_group() {
+  local chat=$1 from=$2 code=$3 title=$4 f ws key
+  f=$(tg_pair_file)
+  if [[ ! -f $f || $(jq -r '.state // ""' "$f") != waiting || $(jq -r '.code // ""' "$f") != "$code" ]]; then
+    relay_log "bot: /vincular con un código que no espero en el chat $chat"
+    return 0
+  fi
+  if (($(date +%s) > $(jq -r '.expires // 0' "$f"))); then
+    send "$chat" "El código venció: corré relay setup de nuevo." >/dev/null || true
+    return 0
+  fi
+  if [[ $from != "$(owner_id)" ]]; then
+    send "$chat" "Solo el dueño del bot puede vincular un grupo." >/dev/null || true
+    return 0
+  fi
+  ws=$(jq -r .workspace "$f")
+  key=$(tg_ws_key "$ws")
+  config_file_set "$(machine_conf_path)" "TELEGRAM_CHAT_$key" "$chat"
+  RELAY_CFG[TELEGRAM_CHAT_$key]=$chat
+  # shellcheck disable=SC2016 # variables de jq
+  jq --arg c "$chat" --arg t "$title" '.state = "done" | .chat = $c | .title = $t' "$f" | write_atomic "$f"
+  send "$chat" "✔ Este grupo queda vinculado al proyecto $ws: acá van a llegar sus preguntas y avisos." >/dev/null || true
+  relay_log "bot: grupo $chat ($title) vinculado a $ws"
+}
+
+# Si machine.conf cambió (un grupo vinculado, una edición a mano), recarga la config.
+CONF_MTIME=''
+conf_reload_if_changed() {
+  local m
+  m=$(file_mtime "$(machine_conf_path)" 2>/dev/null || echo 0)
+  if [[ -n $CONF_MTIME && $m != "$CONF_MTIME" ]]; then
+    RELAY_CFG=() RELAY_CFG_SRC=()
+    unset _RELAY_MACHINE_LOADED
+    config_load_machine 2>/dev/null
+    load_token
+    load_chat
+  fi
+  CONF_MTIME=$m
+}
+
 handle_update() { # <update-json>
   local u=$1 chat from fromj data cbid ask idx q opt mid text reply_to ticket title
   chat=$(jq -r '(.message.chat.id // .callback_query.message.chat.id // empty) | tostring' <<<"$u")
   fromj=$(jq -c '.message.from // .callback_query.from // {}' <<<"$u")
   from=$(jq -r '.id // empty | tostring' <<<"$fromj")
   [[ $chat =~ ^-?[0-9]+$ ]] || return 0
+  text=$(jq -r '.message.text // empty' <<<"$u")
+  if ((chat < 0)) && [[ $text =~ ^/vincular(@[A-Za-z0-9_]+)?[[:space:]]+([0-9]{4,8})[[:space:]]*$ ]]; then
+    pair_group "$chat" "$from" "${BASH_REMATCH[2]}" "$(jq -r '.message.chat.title // ""' <<<"$u")"
+    return 0
+  fi
   if ! U_KEY=$(ws_for_chat "$chat"); then
     relay_log "bot: mensaje de un chat no configurado ($chat) ignorado"
     return 0
@@ -404,7 +451,6 @@ handle_update() { # <update-json>
     do_reply "$ticket" "$opt" "$ask" "$mid"
     return 0
   fi
-  text=$(jq -r '.message.text // empty' <<<"$u")
   mid=$(jq -r '.message.message_id | tostring' <<<"$u")
   [[ -n $text ]] || return 0
   reply_to=$(jq -r '.message.reply_to_message.message_id // empty | tostring' <<<"$u")
@@ -448,9 +494,11 @@ cmd_run() {
   load_chat
   mkdir -p "$(bot_dir)" "$(notify_dir)"
   relay_log "bot: iniciado"
+  conf_reload_if_changed
   (
     local pruned=0
     while :; do
+      conf_reload_if_changed
       flush_once || true
       if (($(date +%s) - pruned > 86400)); then
         msgmap_prune || relay_log "bot: no pude limpiar msgmap.json"
@@ -463,6 +511,7 @@ cmd_run() {
   trap 'kill "$out_pid" 2>/dev/null || true' EXIT
   while :; do
     kill -0 "$out_pid" 2>/dev/null || die "el loop de salida terminó"
+    conf_reload_if_changed
     poll_once 50 || sleep 5
   done
 }

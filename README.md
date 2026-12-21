@@ -25,13 +25,12 @@ Requiere bash ≥ 5 (en macOS: `brew install bash`), git ≥ 2.38, jq y hc; en e
 gh, flock, curl y systemd.
 
 ```sh
-# tu máquina
-curl -fsSL https://raw.githubusercontent.com/gonarguello/relay/main/get.sh | bash -s -- --agents
-# el server
-curl -fsSL https://raw.githubusercontent.com/gonarguello/relay/main/get.sh | bash -s -- --node remote --agents --poll --bot
-# verificá las dos (desde tu máquina)
-relay doctor --remote
+curl -fsSL https://raw.githubusercontent.com/gonarguello/relay/main/get.sh | bash
 ```
+
+En cada máquina (primero el server, después tu computadora). Un asistente pregunta lo
+necesario: rol, carpeta de proyectos, server, agentes, Telegram. Después, en cada proyecto:
+`relay setup`, otro asistente (repos, validación, review, tracker, grupo de Telegram).
 
 El código queda en `~/.local/share/relay`; `relay update` (y `relay update --remote`) lo
 actualiza. Para desarrollar, cloná el repo y corré `./install.sh` desde ahí.

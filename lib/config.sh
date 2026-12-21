@@ -205,3 +205,25 @@ team_handle() {
   known=$(join_by ', ' "${!RELAY_TEAM[@]}")
   die "reviewer '$alias' no está en team.conf (conocidos: ${known:-ninguno})"
 }
+
+# config_file_set <archivo> <CLAVE> <valor> — reemplaza CLAVE=… (o la agrega al final) sin
+# tocar el resto del archivo, su comentario al final de línea ni sus permisos. El valor no
+# puede tener comillas dobles ni saltos de línea.
+config_file_set() {
+  local f=$1 k=$2 v=$3 tmp
+  [[ $k =~ ^[A-Z][A-Za-z0-9_]*$ ]] || die "clave de config inválida: $k"
+  [[ $v != *'"'* && $v != *$'\n'* ]] || die "valor inválido para $k (sin comillas dobles ni saltos de línea)"
+  [[ -f $f ]] || { (umask 077 && : >"$f"); }
+  tmp=$(mktemp "$f.tmp.XXXXXX")
+  K=$k V=$v awk '
+    BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"]; done = 0 }
+    !done && index($0, k "=") == 1 {
+      c = ""
+      if (match($0, /[ \t]+#[^"]*$/)) c = substr($0, RSTART)
+      print k "=\"" v "\"" c; done = 1; next
+    }
+    { print }
+    END { if (!done) print k "=\"" v "\"" }' "$f" >"$tmp"
+  chmod "$(file_mode "$f")" "$tmp"
+  mv "$tmp" "$f"
+}

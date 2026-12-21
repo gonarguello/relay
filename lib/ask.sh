@@ -122,3 +122,15 @@ notify_push() {
     --arg ask "$ask" '{type: $type, job: $job, workspace: $ws, ticket: $t, text: $text, ask_id: $ask}' |
     write_atomic "$d/${EPOCHREALTIME/[.,]/}-$RANDOM.json"
 }
+
+# tg_me → usuario del bot (getMe) o nada. El token va a curl en un archivo de config.
+tg_me() {
+  local tok
+  tok=$(cfg TELEGRAM_BOT_TOKEN)
+  [[ $tok =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] || return 0
+  "${RELAY_CURL_BIN:-curl}" -sS --max-time 10 \
+    -K <(printf 'url = "%s/bot%s/getMe"\n' "${RELAY_TELEGRAM_API:-https://api.telegram.org}" "$tok") 2>/dev/null |
+    jq -r 'select(.ok == true) | .result.username // empty' 2>/dev/null || true
+}
+
+tg_pair_file() { printf '%s/bot/pair.json' "$(relay_state_dir)"; }

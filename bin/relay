@@ -44,6 +44,8 @@ source "$RELAY_HOME/lib/review.sh"
 source "$RELAY_HOME/lib/local.sh"
 # shellcheck source=lib/gc.sh
 source "$RELAY_HOME/lib/gc.sh"
+# shellcheck source=lib/ui.sh
+source "$RELAY_HOME/lib/ui.sh"
 
 relay_usage() {
   cat <<'EOF'

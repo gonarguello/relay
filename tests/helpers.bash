@@ -19,7 +19,7 @@ setup_env() {
   export RELAY_CONFIG_DIR=$TEST_ROOT/config
   export RELAY_STATE_DIR=$TEST_ROOT/state
   export RELAY_NO_GH=1
-  export NO_COLOR=1
+  export NO_COLOR=1 RELAY_NO_UI=1
   unset RELAY_WORKSPACE_ROOT
   export WS=$TEST_ROOT/ws/acme
   export REMOTES=$TEST_ROOT/remotes

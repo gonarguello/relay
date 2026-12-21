@@ -16,11 +16,19 @@ source "$RELAY_HOME/lib/common.sh"
 source "$RELAY_HOME/lib/config.sh"
 # shellcheck source=lib/agents.sh
 source "$RELAY_HOME/lib/agents.sh"
+# shellcheck source=lib/ui.sh
+source "$RELAY_HOME/lib/ui.sh"
+# shellcheck source=lib/install-wizard.sh
+source "$RELAY_HOME/lib/install-wizard.sh"
 
 usage() {
   cat <<'EOF'
-Uso: ./install.sh [--node local|remote] [--bin-dir <dir>] [--agents] [--bot] [--poll] [--check]
+Uso: ./install.sh                 (con una terminal: pregunta todo; lo recomendado)
+       ./install.sh --yes           (sin preguntar: acepta lo detectado y los defaults)
+       ./install.sh [--node local|remote] [--bin-dir <dir>] [--agents] [--bot] [--poll] [--check]
        ./install.sh --uninstall [--bin-dir <dir>]
+
+Con opciones de modo (--node, --agents, --bot, --poll, --check) no pregunta nada.
 
   --node       rol de esta máquina (default: local). Se escribe en machine.conf
                solo si el archivo no existe.
@@ -39,7 +47,6 @@ Uso: ./install.sh [--node local|remote] [--bin-dir <dir>] [--agents] [--bot] [--
 EOF
 }
 
-orig_args=("$@")
 node=local
 bin_dir="$HOME/.local/bin"
 check_only=0
@@ -47,18 +54,20 @@ with_agents=0
 with_bot=0
 with_poll=0
 uninstall=0
+mode_flags=0 bin_given=0 do_linger=0 tg_test=0
 while (($#)); do
   case $1 in
     -h | --help) usage; exit 0 ;;
-    --node) [[ $# -ge 2 ]] || die "--node requiere un valor"; node=$2; shift 2 ;;
-    --node=*) node=${1#*=}; shift ;;
-    --bin-dir) [[ $# -ge 2 ]] || die "--bin-dir requiere un valor"; bin_dir=$2; shift 2 ;;
-    --bin-dir=*) bin_dir=${1#*=}; shift ;;
-    --check) check_only=1; shift ;;
-    --agents) with_agents=1; shift ;;
-    --bot) with_bot=1; shift ;;
-    --poll) with_poll=1; shift ;;
-    --uninstall) uninstall=1; shift ;;
+    --node) [[ $# -ge 2 ]] || die "--node requiere un valor"; node=$2; mode_flags=1; shift 2 ;;
+    --node=*) node=${1#*=}; mode_flags=1; shift ;;
+    --bin-dir) [[ $# -ge 2 ]] || die "--bin-dir requiere un valor"; bin_dir=$2; bin_given=1; shift 2 ;;
+    --bin-dir=*) bin_dir=${1#*=}; bin_given=1; shift ;;
+    --check) check_only=1; mode_flags=1; shift ;;
+    --agents) with_agents=1; mode_flags=1; shift ;;
+    --bot) with_bot=1; mode_flags=1; shift ;;
+    --poll) with_poll=1; mode_flags=1; shift ;;
+    --uninstall) uninstall=1; mode_flags=1; shift ;;
+    -y | --yes) UI_AUTO=1; shift ;;
     *) die "argumento inesperado: $1" ;;
   esac
 done
@@ -66,6 +75,14 @@ done
 if ((with_bot)) && [[ $node != remote ]]; then die "--bot es solo para el nodo remoto (--node remote)"; fi
 if ((with_poll)) && [[ $node != remote ]]; then die "--poll es solo para el nodo remoto (--node remote)"; fi
 unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+
+# Asistente: sin opciones de modo, con una terminal (o con --yes)
+wizard=0
+if ((!mode_flags)) && { ((UI_AUTO)) || ui_interactive; }; then
+  wizard=1
+  config_load_machine
+  wiz_node
+fi
 
 # --- desinstalación ---------------------------------------------------------------
 if ((uninstall)); then
@@ -109,18 +126,31 @@ fi
 
 # --- dependencias ---------------------------------------------------------------
 missing=0
+dep_hint() { # <cmd> → cómo instalarlo en este sistema
+  local pkg=$1
+  [[ $pkg == flock ]] && pkg=util-linux
+  if [[ $(uname -s) == Darwin ]]; then
+    printf 'brew install %s' "$pkg"
+  elif has_cmd apt-get; then
+    printf 'sudo apt install %s' "$pkg"
+  elif has_cmd dnf; then
+    printf 'sudo dnf install %s' "$pkg"
+  else
+    printf 'instalá %s' "$pkg"
+  fi
+}
 check_dep() { # <cmd> <required|recommended> <para qué>
   if has_cmd "$1"; then
     log_ok "$1"
   elif [[ $2 == required ]]; then
-    log_err "$1 — requerido ($3)"
+    log_err "$1 — requerido ($3): $(dep_hint "$1")"
     missing=1
   else
-    log_warn "$1 — recomendado ($3)"
+    log_warn "$1 — recomendado ($3): $(dep_hint "$1")"
   fi
 }
 
-log_head "Dependencias ($node)"
+if ((wizard)); then ui_title "Revisando lo necesario"; else log_head "Dependencias ($node)"; fi
 log_ok "bash $BASH_VERSION"
 check_dep git required "todo"
 check_dep jq required "JSON de hc y gh"
@@ -138,8 +168,12 @@ if has_cmd git; then
     missing=1
   fi
 fi
-((missing == 0)) || die "faltan dependencias requeridas"
+((missing == 0)) || die "faltan dependencias requeridas: instalalas y volvé a correr el instalador"
 if ((check_only)); then exit 0; fi
+if ((wizard)); then
+  wiz_rest
+  ui_title "Instalando"
+fi
 
 # --- comandos -------------------------------------------------------------------
 log_head "Comandos → $bin_dir"
@@ -178,9 +212,16 @@ else
     umask 077
     render_template "$RELAY_HOME/templates/machine.conf" NODE "$node" >"$conf"
   )
-  log_ok "machine.conf creado (NODE=$node); revisalo"
+  log_ok "machine.conf creado (NODE=$node)"
 fi
 chmod 600 "$conf"
+if ((wizard)); then
+  config_file_set "$conf" NODE "$node"
+  wiz_apply_conf "$conf"
+  unset _RELAY_MACHINE_LOADED
+  config_load_machine
+  log_ok "machine.conf actualizado con tus respuestas"
+fi
 
 # --- estado -----------------------------------------------------------------------
 state=$(relay_state_dir)
@@ -225,8 +266,11 @@ if ((with_bot)); then
     systemctl --user enable relay-bot.service >/dev/null 2>&1
     systemctl --user restart relay-bot.service
     log_ok "relay-bot activo (logs: journalctl --user -u relay-bot)"
+    if ((tg_test)); then
+      if "$bin_dir/relay-bot" test >/dev/null 2>&1; then log_ok "te mandé un mensaje de prueba por Telegram"; else log_warn "no pude mandar el mensaje de prueba (relay-bot test)"; fi
+    fi
   fi
-  if has_cmd loginctl && [[ $(loginctl show-user "$USER" -p Linger --value 2>/dev/null) != yes ]]; then
+  if ((!wizard)) && has_cmd loginctl && [[ $(loginctl show-user "$USER" -p Linger --value 2>/dev/null) != yes ]]; then
     log_warn "sin linger, el bot se detiene al cerrar sesión: sudo loginctl enable-linger $USER"
   fi
 fi
@@ -247,11 +291,26 @@ if ((with_poll)); then
   systemctl --user enable relay-poll.timer >/dev/null 2>&1
   systemctl --user restart relay-poll.timer
   log_ok "relay-poll cada ${interval}s (logs: journalctl --user -u relay-poll)"
-  if has_cmd loginctl && [[ $(loginctl show-user "$USER" -p Linger --value 2>/dev/null) != yes ]]; then
+  if ((!wizard)) && has_cmd loginctl && [[ $(loginctl show-user "$USER" -p Linger --value 2>/dev/null) != yes ]]; then
     log_warn "sin linger, el timer se detiene al cerrar sesión: sudo loginctl enable-linger $USER"
   fi
 fi
 
-printf '%s\n' "${orig_args[@]}" | grep -v '^$' >"$state/install-args" || true
+if ((do_linger)); then
+  log_head "linger"
+  if sudo loginctl enable-linger "$USER"; then log_ok "linger activo: los servicios siguen al cerrar la sesión"; else log_warn "no se pudo; después: sudo loginctl enable-linger $USER"; fi
+fi
+
+# lo que quedó decidido (por flags o por el asistente), para que relay update lo repita
+saved=(--node "$node")
+((with_agents)) && saved+=(--agents)
+((with_poll)) && saved+=(--poll)
+((with_bot)) && saved+=(--bot)
+((bin_given)) && saved+=(--bin-dir "$bin_dir")
+printf '%s\n' "${saved[@]}" >"$state/install-args"
 log_ok "relay $RELAY_VERSION instalado ($(git -C "$RELAY_HOME" rev-parse --short HEAD 2>/dev/null || echo "sin git") en $RELAY_HOME)"
-log_info "verificalo con: relay doctor$([[ $node == local ]] && printf ' --remote')"
+if ((wizard)); then
+  wiz_next_steps
+else
+  log_info "verificalo con: relay doctor$([[ $node == local ]] && printf ' --remote')"
+fi

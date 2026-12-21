@@ -1,10 +1,11 @@
 #!/bin/sh
 # relay — instalación en una línea:
 #
-#   curl -fsSL https://raw.githubusercontent.com/gonarguello/relay/main/get.sh | bash -s -- [opciones]
+#   curl -fsSL https://raw.githubusercontent.com/gonarguello/relay/main/get.sh | bash
 #
-# Clona relay en RELAY_DIR (o lo actualiza si ya está) y corre install.sh con las opciones
-# dadas (ver: install.sh --help). Corre con cualquier sh/bash; install.sh necesita bash >= 5.
+# Clona relay en RELAY_DIR (o lo actualiza si ya está) y corre install.sh: sin opciones, un
+# asistente pregunta todo; con opciones (ver install.sh --help) o --yes, no pregunta nada.
+# Corre con cualquier sh/bash; install.sh necesita bash >= 5.
 #
 #   RELAY_DIR   dónde vive el código (default: ~/.local/share/relay)
 #   RELAY_REF   rama o tag a instalar (default: main)
@@ -46,5 +47,8 @@ else
   git -C "$DIR" checkout -q "$REF"
 fi
 
-# install.sh no lee de stdin; se lo cerramos por si el script llegó por un pipe
+# Sin opciones: el asistente de install.sh pregunta por la terminal (stdin es el pipe de curl).
+if [ $# -eq 0 ] && (exec </dev/tty) 2>/dev/null; then
+  exec "$BASH5" "$DIR/install.sh" </dev/tty
+fi
 exec "$BASH5" "$DIR/install.sh" "$@" </dev/null

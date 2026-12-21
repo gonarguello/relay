@@ -87,6 +87,8 @@ relay-worker — cola y ejecución de jobs (nodo remoto)
   dispatch [--workspace <ws>] [--by <quién>] <TICKET> [agente]
                                 encola la implementación desde este nodo (rama ya en origin)
   sync [--workspace <ws>]       relay sync en los workspaces de este nodo
+  tg-info [ws]                  JSON: Telegram configurado, bot activo y grupo del proyecto
+  tg-pair <ws>                  código para vincular un grupo (relay setup); tg-pair-status
 EOF
 }
 
@@ -813,6 +815,32 @@ cmd_sync() {
   return "$rc"
 }
 
+# tg-info [workspace] → JSON {configured, running, bot, group}: si este nodo tiene Telegram,
+# si el bot corre y el grupo del proyecto (para relay setup).
+cmd_tg_info() {
+  local ws=${1:-} me='' grp='' run=false
+  if [[ -n $(cfg TELEGRAM_BOT_TOKEN) && -n $(cfg TELEGRAM_CHAT_ID) ]]; then me=$(tg_me); fi
+  if [[ -n $ws ]]; then grp=$(cfg "TELEGRAM_CHAT_$(tg_ws_key "$ws")"); fi
+  if systemctl --user is-active --quiet relay-bot 2>/dev/null; then run=true; fi
+  jq -n --arg b "$me" --arg g "$grp" --argjson r "$run" '{configured: ($b != ""), running: $r, bot: $b, group: $g}'
+}
+
+# tg-pair <workspace> → código para vincular un grupo de Telegram al proyecto: el bot lo espera
+# 10 minutos ("/vincular@bot <código>" en el grupo, del dueño del bot).
+cmd_tg_pair() {
+  local ws=${1:-} code
+  [[ $ws =~ ^[A-Za-z0-9._-]+$ ]] || die "uso: relay-worker tg-pair <workspace>"
+  [[ -n $(cfg TELEGRAM_BOT_TOKEN) ]] || die "este nodo no tiene Telegram configurado"
+  code=$(printf '%04d' $((RANDOM % 10000)))
+  mkdir -p "$(dirname "$(tg_pair_file)")"
+  jq -n --arg w "$ws" --arg c "$code" --argjson e $(($(date +%s) + 600)) \
+    '{workspace: $w, code: $c, expires: $e, state: "waiting"}' | write_atomic "$(tg_pair_file)"
+  printf '%s\n' "$code"
+}
+
+# tg-pair-status → JSON del vínculo en curso ({state: waiting|done, title…}) o {}
+cmd_tg_pair_status() { cat "$(tg_pair_file)" 2>/dev/null || echo '{}'; }
+
 cmd_info() {
   jq -n --arg v "$RELAY_VERSION" --arg n "$(cfg NODE)" --arg r "$(cfg_path WORKSPACES_ROOT)" \
     --arg c "$(git -C "$RELAY_HOME" rev-parse --short HEAD 2>/dev/null || true)" \
@@ -1319,6 +1347,9 @@ main() {
     gc) gc_run "$@" ;;
     dispatch) cmd_dispatch "$@" ;;
     sync) cmd_sync "$@" ;;
+    tg-info) cmd_tg_info "$@" ;;
+    tg-pair) cmd_tg_pair "$@" ;;
+    tg-pair-status) cmd_tg_pair_status ;;
     *) die "comando desconocido: $cmd (ver relay-worker help)" ;;
   esac
 }

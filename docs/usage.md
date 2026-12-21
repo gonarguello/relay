@@ -21,19 +21,29 @@ en los dos nodos: relay no los frena a mitad de camino para pedir permisos.
 
 ## 2. Instalación
 
-Un comando en cada máquina. Clona relay en `~/.local/share/relay` y corre su `install.sh`
-con las opciones que le pases (es idempotente):
+El mismo comando en cada máquina (primero el server, después tu computadora):
 
 ```sh
-# en tu máquina
-curl -fsSL https://raw.githubusercontent.com/gonarguello/relay/main/get.sh | bash -s -- --agents
-
-# en el server
-curl -fsSL https://raw.githubusercontent.com/gonarguello/relay/main/get.sh | bash -s -- --node remote --agents --poll --bot
+curl -fsSL https://raw.githubusercontent.com/gonarguello/relay/main/get.sh | bash
 ```
 
-`RELAY_REF=v1.0` antes de `bash` fija una versión; `RELAY_DIR` cambia dónde queda el código.
-Si ya tenés un clone del repo (para desarrollar), `./install.sh …` desde ahí hace lo mismo.
+Clona relay en `~/.local/share/relay` y arranca un asistente que pregunta lo necesario:
+
+- **Computadora o server.** Lo detecta (macOS → computadora; Linux sin escritorio → server).
+- **Carpeta de tus proyectos** (default `~/Documents/Workspace`).
+- **En la computadora:** en qué server trabajan los agentes (las máquinas que conoce `hc`) y si
+  ya tiene relay.
+- **Agentes:** cuáles encontró y si los prepara (skills de relay y confianza en la carpeta). En
+  el server, quién implementa, quién revisa y cuántos trabajan a la vez.
+- **En el server:** si relay sigue solo reviews y merges (timer), el bot de Telegram (pegás el
+  token de @BotFather, le mandás un mensaje al bot y detecta tu chat solo) y *linger* para que
+  los servicios sigan al cerrar la sesión (corre `sudo`, con tu contraseña).
+
+Volver a correrlo es seguro: lo configurado aparece como default. `RELAY_REF=v1.0` antes de
+`bash` fija una versión; `RELAY_DIR` cambia dónde queda el código. Para desarrollar, cloná el
+repo y corré `./install.sh` desde ahí.
+
+Sin preguntas (scripts): `… | bash -s -- --yes` acepta lo detectado, o con opciones:
 
 | Opción | Qué hace |
 |---|---|
@@ -43,12 +53,11 @@ Si ya tenés un clone del repo (para desarrollar), `./install.sh …` desde ahí
 | `--bot` | (remoto) servicio `relay-bot` de Telegram |
 | `--uninstall` | revierte todo lo anterior; conserva config, estado y backups |
 
-En el server, los servicios de usuario necesitan *linger* para seguir corriendo sin sesión
-abierta: `sudo loginctl enable-linger $USER`.
+Con opciones, *linger* no se activa solo: `sudo loginctl enable-linger $USER`.
 
 ### machine.conf
 
-Revisalo después de instalar. Las claves que más importan:
+El asistente lo completa. Para ajustar algo a mano, las claves que más importan:
 
 | Clave | Para qué |
 |---|---|
@@ -87,9 +96,27 @@ lado:
 
 ```sh
 cd ~/Documents/Workspace/acme
-relay setup          # genera acme-docs/.relay/project.conf y team.conf
-# revisalos, commitealos y pushealos: el server lee la config de origin
+relay setup
 ```
+
+Es un asistente, como el instalador:
+
+1. **Repos:** cuáles de los que están al lado del docs son del proyecto, sus alias
+   (`relay init T api`) y la rama base.
+2. **Validación de cada repo:** sugiere el comando según lo que encuentra (`package.json` con
+   `lint`/`typecheck`/`test`, `Makefile` con `check`/`test`, `go.mod`, `Cargo.toml`,
+   `pyproject.toml`…). Enter acepta, `-` no valida.
+3. **App:** cómo se levanta para probarla (opcional).
+4. **Review:** agentes, o una persona del equipo por su usuario de GitHub (queda en `team.conf`).
+5. **Tickets:** Jira, Linear o ninguno (URL, clave y estado al mergear).
+6. **Telegram:** si los avisos del proyecto van a un grupo. Agregás el bot al grupo y mandás
+   `/vincular@<bot> <código>`; el server lo registra solo. Se puede hacer después con
+   `relay setup --telegram`.
+7. **Commit y push** de `.relay/` en la rama base de docs, aunque estés parado en otra rama
+   (el server lee la config de `origin`).
+
+Volver a correrlo es seguro: lo configurado es el default. Sin terminal, o con `--yes`, genera
+la config con lo detectado y no commitea.
 
 `project.conf` (versionado en docs):
 
@@ -195,13 +222,15 @@ hace fetch y limpia worktrees.
 
 ## 6. Telegram (solo el server)
 
-1. Creá un bot con @BotFather y poné `TELEGRAM_BOT_TOKEN` en `machine.conf` (600; el token es
-   un secreto).
-2. Escribile al bot y corré `relay-bot chat-id` para ver tu ID: `TELEGRAM_CHAT_ID`.
-3. `relay-bot test` y después `./install.sh --node remote --bot`.
+El bot se configura en el asistente del instalador del server: pegás el token de @BotFather y
+le mandás un mensaje al bot para que detecte tu chat (`TELEGRAM_BOT_TOKEN` y
+`TELEGRAM_CHAT_ID` en `machine.conf`, 600; el token es un secreto).
 
-Opcional, un grupo por proyecto: `TELEGRAM_CHAT_<workspace>` (en el nombre, `-` y `.` pasan a
-`_`) y `TELEGRAM_USERS_<workspace>` con los IDs de quienes pueden responder. Vos siempre podés.
+Un grupo por proyecto (opcional) se vincula desde `relay setup` (o `relay setup --telegram`):
+queda como `TELEGRAM_CHAT_<workspace>` en el `machine.conf` del server. Quienes además de vos
+puedan responder van en `TELEGRAM_USERS_<workspace>` (IDs): cuando alguien no autorizado
+escribe, el bot te manda por privado su ID y la línea para agregarlo. Si cambiás `machine.conf`,
+el bot lo recarga solo.
 
 | Comando | Qué hace |
 |---|---|

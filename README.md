@@ -1,37 +1,42 @@
 # relay
 
 Coordina el ciclo de vida de un ticket entre tu máquina, un server remoto y agentes de código
-(Claude Code, Codex), usando herdr-app/`hc`, Git, `git worktree`, `flock` y `gh`.
-El diseño completo está en [docs/design.md](docs/design.md).
+(Claude Code, Codex): spec, implementación en el server, preguntas al humano (ventana,
+terminal o Telegram), cambio de máquina sin perder trabajo, PRs, review por agentes o por una
+persona, merge y tickets de seguimiento. Usa herdr-app/`hc`, Git, `git worktree`, `flock` y `gh`.
+
+- **Uso:** [docs/usage.md](docs/usage.md)
+- **Diseño y decisiones:** [docs/design.md](docs/design.md)
 
 ## Estado
 
 | Fase | Contenido | Estado |
 |---|---|---|
-| F0 | Spike de herdr-app / hc | ✔ |
-| F1 | `setup`, `init`, `branch`, `sync`, `status`, `install.sh` | ✔ |
-| F2+ | cola remota, dispatch, preguntas, switch, review loop | pendiente |
+| F0–F1 | spike de herdr; `setup`, `init`, `branch`, `sync`, `status`, `install.sh` | ✔ |
+| F2–F3 | cola remota, `dispatch`, `finish`, preguntas, `reply`, park/resume, bot de Telegram | ✔ |
+| F4 | `switch-remote`, `switch-local`, `resume`, handover y WIP | ✔ |
+| F5–F6 | `relay pr`, review loop por agentes y por una persona, merge, seguimiento | ✔ |
+| F7 | `relay doctor`, `relay gc`, recuperación de jobs colgados, `/dispatch` y `/sync` en el bot, guía de uso | ✔ |
+| F8 | economía: costo por job, niveles de modelo y esfuerzo (propuesta) | pendiente |
 
-## Instalación
+## Instalación rápida
 
-Requiere bash ≥ 5 (en macOS: `brew install bash`), git ≥ 2.38 y jq. Recomendados: gh, hc.
+Requiere bash ≥ 5 (en macOS: `brew install bash`), git ≥ 2.38, jq y hc; en el server además
+gh, flock, curl y systemd.
 
 ```sh
-./install.sh                 # en tu máquina (NODE=local)
-./install.sh --node remote   # en el server
+./install.sh --agents                            # tu máquina
+./install.sh --node remote --agents --poll --bot # el server
+relay doctor --remote                            # verifica las dos
 ```
 
-Enlaza `bin/*` en `~/.local/bin`, crea `~/.config/relay/machine.conf` (600) y el directorio de estado.
-
-## Uso (F1)
+## Uso en una línea por paso
 
 ```sh
-cd ~/Documents/Workspace/acme
-relay setup                  # genera acme-docs/.relay/{project,team}.conf (revisar y commitear)
-relay init ACME-12 api       # rama feat/ACME-12 en docs + spec.md, y en acme-api
-relay branch ACME-12 web     # suma un repo al ticket
-relay status                 # repos y tickets con su estado
-relay sync                   # fetch, base al día, limpieza de worktrees, ramas activas
+relay init ACME-12            # rama + spec en docs
+relay dispatch ACME-12        # lo implementa un agente en el server (lo ves en herdr-app)
+relay reply ACME-12 "USD"     # si el agente preguntó algo
+relay pr ACME-12              # PRs + review + merge
 ```
 
 ## Desarrollo

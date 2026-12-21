@@ -42,6 +42,8 @@ source "$RELAY_HOME/lib/remote.sh"
 source "$RELAY_HOME/lib/review.sh"
 # shellcheck source=lib/local.sh
 source "$RELAY_HOME/lib/local.sh"
+# shellcheck source=lib/gc.sh
+source "$RELAY_HOME/lib/gc.sh"
 
 relay_usage() {
   cat <<'EOF'
@@ -74,6 +76,10 @@ Agentes
   finish ok|parked|failed ["resumen"] lo llama el agente al terminar su tarea
   relay-ask "<pregunta>" [opción…]    el agente le pregunta algo al humano (no bloquea)
   pack-context [--done]               insumos y cierre de handover.md (skill relay-handover)
+
+Mantenimiento
+  doctor [--remote]                   diagnóstico de esta máquina (y del nodo remoto)
+  gc [--dry-run]                      rota el log y limpia jobs y reviews viejos
 
 Opciones globales
   -h, --help                  esta ayuda

@@ -35,6 +35,9 @@ config_defaults() {
     [TELEGRAM_BOT_TOKEN]=''
     [TELEGRAM_CHAT_ID]=''
     [POLL_INTERVAL]=300
+    [RETENTION_DAYS]=30
+    [LOG_MAX_KB]=1024
+    [LOG_KEEP]=3
     # proyecto
     [PROJECT]=''
     [REPOS]=''

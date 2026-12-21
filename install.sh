@@ -246,3 +246,4 @@ if ((with_poll)); then
 fi
 
 log_ok "relay $RELAY_VERSION instalado"
+log_info "verificalo con: relay doctor$([[ $node == local ]] && printf ' --remote')"

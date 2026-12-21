@@ -77,6 +77,28 @@ file_mode() {
   stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"
 }
 
+# Fecha de modificación (epoch) de un archivo.
+file_mtime() {
+  stat -c '%Y' "$1" 2>/dev/null || stat -f '%m' "$1"
+}
+
+# Tamaño en KB de un archivo o directorio.
+du_kb() { du -sk "$1" 2>/dev/null | awk '{print $1}'; }
+
+# proc_id <pid> → "pid inicio": identifica a un proceso aunque su PID se reuse después
+# (p. ej. tras un reinicio). proc_alive <proc_id> → ¿sigue vivo ese mismo proceso?
+proc_id() {
+  local s
+  s=$(ps -o lstart= -p "$1" 2>/dev/null) && [[ -n $s ]] || return 1
+  read -r s <<<"$s"
+  printf '%s %s' "$1" "$(tr -s ' ' <<<"$s")"
+}
+proc_alive() {
+  local pid=${1%% *}
+  [[ $pid =~ ^[0-9]+$ ]] || return 1
+  [[ $(proc_id "$pid" 2>/dev/null) == "$1" ]]
+}
+
 # render_template <archivo> [CLAVE VALOR]... → reemplaza {{CLAVE}} por VALOR, literal.
 render_template() {
   local content key val

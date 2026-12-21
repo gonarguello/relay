@@ -8,11 +8,13 @@ Uso: relay sync [--no-gh]
 Por cada repo del workspace (docs + REPOS):
   - git fetch --all --prune
   - actualiza la rama base por fast-forward (con checkout si estás parado en ella y
-    el árbol está limpio; sin checkout si estás en otra rama)
+    el árbol está limpio; sin checkout si estás en otra rama). En el nodo remoto nunca
+    toca el checkout: los clones pueden ser de otro agente y relay trabaja con origin
   - git worktree prune y borra worktrees de .worktrees/ ya mergeados: árbol limpio y
     (PR mergeado según gh, o rama remota inexistente con la punta contenida en la
     base). Nunca toca tickets con un job corriendo en esta máquina.
   - lista las ramas de tickets activas en origin (BRANCH_TYPES) con su PR
+  - una vez por día, limpia el estado de relay (relay gc)
 
   --no-gh   no consulta PRs en GitHub
 EOF
@@ -52,7 +54,10 @@ cmd_sync() {
     fi
 
     cur=$(git_current_branch "$dir")
-    if [[ $cur == "$base" ]]; then
+    if [[ $cur == "$base" && $(cfg NODE) == remote ]]; then
+      # en el nodo remoto los clones pueden ser de otro agente y relay trabaja con origin
+      log_ok "$repo: fetch hecho (en el nodo remoto no toco el checkout)"
+    elif [[ $cur == "$base" ]]; then
       if ! git_is_clean "$dir"; then
         log_warn "$repo: en $base con cambios sin commitear; no lo actualizo"
       elif git_remote_branch_exists "$dir" "$base"; then
@@ -94,6 +99,7 @@ cmd_sync() {
     log_info "no hay ramas de tickets activas en origin"
   fi
   relay_log "sync ok"
+  gc_maybe
 }
 
 _sync_remote_ticket_branches() {

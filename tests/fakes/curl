@@ -32,5 +32,6 @@ case $method in
     n=$(( $(cat "$D/counter" 2>/dev/null || echo 100) + 1 )); echo "$n" >"$D/counter"
     printf '{"ok":true,"result":{"message_id":%d}}\n' "$n"
     ;;
+  getMe) echo '{"ok":true,"result":{"id":123,"username":"relay_test_bot"}}' ;;
   *) echo '{"ok":true,"result":true}' ;;
 esac

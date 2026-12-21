@@ -125,6 +125,25 @@ job_agent_status() {
   if [[ -f $f ]]; then head -n 1 "$f"; fi
 }
 
+# job_runner_state <job_id> → alive | dead | unknown: ¿sigue vivo el proceso del worker que
+# corre el job? (jobs/<id>/runner lo escribe job_run). unknown = el job no lo registró.
+job_runner_state() {
+  local f
+  f="$(job_dir "$1")/runner"
+  if [[ ! -s $f ]]; then echo unknown; return 0; fi
+  if proc_alive "$(head -n 1 "$f")"; then echo alive; else echo dead; fi
+}
+
+# queue_stale_running → JOB_ID de los jobs en running/ cuyo worker ya no existe.
+queue_stale_running() {
+  local f id
+  for f in "$(queue_dir)"/running/*.job; do
+    [[ -f $f ]] || continue
+    id=$(basename "$f" .job)
+    if [[ $(job_runner_state "$id") == dead ]]; then printf '%s\n' "$id"; fi
+  done
+}
+
 job_log() { # <job_id> <mensaje>
   local d
   d=$(job_dir "$1")

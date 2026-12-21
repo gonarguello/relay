@@ -1,6 +1,6 @@
 # relay — Documento de diseño
 
-> Estado: v0.9 · 2026-12-19 · F0–F6 completadas (F6: review de una persona por poll); F8 (economía) propuesta — ver §10.11, §13.3, §19
+> Estado: v1.0 · 2026-12-21 · F0–F7 completadas (F7: doctor, gc, recuperación de jobs colgados, /dispatch y /sync, guía de uso en `docs/usage.md`); F8 (economía) propuesta — ver §7, §10.15, §19
 > Alcance: spec de implementación. Lo que acá no está definido no se implementa sin actualizar este documento.
 
 ## 1. Objetivo
@@ -147,6 +147,9 @@ AGENT_EXTRA_ARGS_codex=""
 TELEGRAM_BOT_TOKEN=…           # solo remoto
 TELEGRAM_CHAT_ID=…             # solo remoto; único chat aceptado
 POLL_INTERVAL=300
+RETENTION_DAYS=30              # relay gc: jobs, reviews cerrados, handovers y notificaciones más viejos
+LOG_MAX_KB=1024                # relay.log rota al pasar este tamaño…
+LOG_KEEP=3                     # …y se conservan relay.log.1 … .N
 ```
 
 ### 6.2 Proyecto — `<x>-docs/.relay/project.conf` (versionado)
@@ -191,7 +194,7 @@ flag CLI > `RELAY_*` env > project.conf > machine.conf > default.
 ├── queue/{pending,running,done}/…job
 ├── locks/slot-<n>.lock
 ├── reviews/<T>.json                # review loop (solo remoto): PRs, ronda, máx., estado, próximo paso
-├── jobs/<jobid>/{status,result,terminal,agent,session_id,summary,repos,log}
+├── jobs/<jobid>/{status,result,terminal,agent,session_id,summary,repos,log,runner}
 │   ├── ask.json · answer.json      # pregunta pendiente / respuesta en camino
 │   ├── asks/<ask_id>.json          # historial: answered | window | timeout
 │   └── switch.json                 # pedido de switch-local: requested|handover|checkpoint|done|failed
@@ -199,8 +202,13 @@ flag CLI > `RELAY_*` env > project.conf > machine.conf > default.
 ├── notify/*.json                   # notificaciones para relay-bot (solo si hay Telegram)
 ├── spaces/<proyecto>            # id del space de herdr-app (solo en iris, lo escribe la Mac)
 ├── bot/{offset,msgmap.json}
-└── logs/relay.log
+├── gc.stamp                        # última limpieza (epoch)
+└── logs/relay.log{,.1,…}
 ```
+
+`runner` = `"<pid> <inicio>"` del worker que corre el job (`ps -o lstart`): si ese proceso ya no existe (reinicio del nodo, slot matado), el job está colgado y `relay-worker recover` (lo corre cada poll) lo cierra: vale el resultado de `relay finish` si el agente llegó a escribirlo; si no, falla con un resumen que dice cómo seguir (`relay resume <T>`). Sin esto, un job en `running/` sin supervisor bloqueaba al ticket para siempre (`queue_claim` saltea tickets ocupados).
+
+**Retención (`relay gc`, F7):** rota `relay.log` al pasar `LOG_MAX_KB` y borra jobs terminados hace más de `RETENTION_DAYS` (conserva siempre el último de cada ticket, que usan `resume` y la respuesta en frío, y todos los de tickets con un job en curso o un review abierto), reviews `merged`/`manual`, `handover/*` y `notify/*` viejos. Nunca toca worktrees: eso es de `relay sync`, que mira git y los PRs. Corre sola una vez por día desde el poll (remoto) y desde `relay sync` (local), bajo `locks/gc.lock`. El bot limpia `msgmap.json` (entradas de preguntas o reviews que ya no existen) una vez por día desde su loop de salida, que es el único que lo escribe.
 
 **`.job`** (KEY=VALUE): `JOB_ID, TYPE, WORKSPACE, TICKET, BRANCH, AGENT, DOCS_URL, REPO_URLS (repo=url,repo=url…), ROUND, PR, RESUME_SESSION, RESTORE (1 = aplicar origin/relay-wip/<T>), CREATED_AT, ORIGIN (cli|bot|poll|resume)`. Valores restringidos a `[A-Za-z0-9._:/@+=,~_-]`.
 
@@ -446,6 +454,12 @@ Crea o recupera el space `relay-<proyecto>` @iris y etiqueta los jobs vivos que 
 ### 10.14 `relay status [--remote|--all]`
 F1 (hecho): repos (rama, árbol, distancia a la base) y tickets derivados de ramas locales/origin + archivos de docs + PRs de gh (`--fetch`, `--no-gh`). F2+ suma cola remota y terminales. Tabla final: ticket · repo · estado (§7) · nodo · terminal · PR · antigüedad. Fuente: `hc ls` (local + `iris/`), cola remota y `gh pr list --label relay`. Más las últimas 20 líneas de `relay.log` de iris.
 
+### 10.15 `relay doctor [--remote]` — Local y remoto (F7)
+Diagnóstico de la máquina: dependencias (versiones, `gh auth`, `hc` responde), instalación (relay del PATH, `machine.conf` y sus permisos, enteros válidos, `WORKSPACES_ROOT`, estado escribible), agentes (instalados, skills enlazadas; en remoto, los agentes de cada rol instalados), nodo remoto desde local (responde, `NODE=remote`, mismo commit de relay), servicios en remoto (`relay-poll.timer`, `relay-bot` si hay Telegram, linger, `getMe` sin mostrar el token), cola (jobs colgados, pendientes sin slots, preguntas, reviews en need-input) y mantenimiento (tamaño del log y del estado, última limpieza, lo que borraría gc, directorios de ticket sin actividad hace 7+ días). Dentro de un workspace, además: repos clonados con origin y `origin/<base>`, permiso en GitHub (`viewerPermission` ≥ WRITE), `VALIDATE_*`, revisores si `REVIEW_MODE=other`, `ALLOWED_AGENTS`, tracker. Imprime en stdout (así vuelve por `hc exec`); sale con 1 si hay algún ✖. `--remote` lo corre también en `REMOTE_MACHINE`.
+
+### 10.16 `relay gc [--dry-run]` — Local y remoto (F7)
+Ver retención en §7.
+
 ## 11. Checkpoint WIP y restore
 
 **Checkpoint** (origen):
@@ -571,16 +585,16 @@ Los agentes usan la cuenta `gh` de iris (la misma del dueño). Sin approve/reque
 | Entrada | Acción |
 |---|---|
 | Reply a una pregunta / botón de opción | `relay reply <T> "<texto>"` |
-| `/dispatch <T> <repo> [agent]` | encola `implement` (ramas ya pusheadas) |
+| `/dispatch <T> [agent]` | encola `implement` (la rama de docs con la spec ya en origin; el workspace se deduce de eso o del grupo) |
 | `/status` | `relay status --remote` resumido |
 | `/reply <T> <texto>` | igual que reply |
 | `/review <T> continue\|merge\|takeover` | `relay review …` |
-| `/sync` | `relay sync` en los workspaces de iris |
+| `/sync` | `relay sync` en los workspaces de iris (en el remoto, sync no toca el checkout de los clones) |
 | `/logs <T>` | `hc read iris/<t> --lines 30` |
 
 Mensajes salientes: pregunta (con opciones), listo para probar, mergeado, need-input, job fallido, `blocked` no reconocido, turno terminado sin `relay finish`.
 
-**Implementación (F3):** la salida no lee `hc events`: el worker ya detecta todo, así que escribe cada notificación en `notify/` y el loop de salida del bot las envía y borra (reintenta si no hay red; descarta si Telegram rechaza). Una pregunta sale con un botón por opción (`callback_data = a|<ask_id>|<i>`); `bot/msgmap.json` asocia el mensaje con la pregunta para aceptar *replies* y para editarlo cuando se resuelve ("→ respondida (telegram): …", "→ respondida en la ventana", "→ sin respuesta: estacionado"). El token viaja a curl en un archivo de config (`-K`), nunca en argv. Comandos v1: `/status`, `/reply`, `/logs`, `/help`, `/review` (F5); `/dispatch` y `/sync` quedan para F7. El aviso de need-input sale con tres botones (Otra ronda · Mergear + tickets · Lo tomo yo). Setup: `relay-bot chat-id` (muestra quién le escribió al bot), `relay-bot test`, `./install.sh --node remote --bot` (unidad `systemd --user`, `Restart=always`).
+**Implementación (F3):** la salida no lee `hc events`: el worker ya detecta todo, así que escribe cada notificación en `notify/` y el loop de salida del bot las envía y borra (reintenta si no hay red; descarta si Telegram rechaza). Una pregunta sale con un botón por opción (`callback_data = a|<ask_id>|<i>`); `bot/msgmap.json` asocia el mensaje con la pregunta para aceptar *replies* y para editarlo cuando se resuelve ("→ respondida (telegram): …", "→ respondida en la ventana", "→ sin respuesta: estacionado"). El token viaja a curl en un archivo de config (`-K`), nunca en argv. Comandos v1: `/status`, `/reply`, `/logs`, `/help`, `/review` (F5); `/dispatch` y `/sync` (F7, vía `relay-worker dispatch|sync`; `/dispatch` busca en los workspaces del nodo el docs cuya rama `<tipo>/<T>` en origin tiene `tickets/<T>/spec.md`, valida el agente contra los instalados y `ALLOWED_AGENTS`, y encola con `ORIGIN=bot`). El aviso de need-input sale con tres botones (Otra ronda · Mergear + tickets · Lo tomo yo). Setup: `relay-bot chat-id` (muestra quién le escribió al bot), `relay-bot test`, `./install.sh --node remote --bot` (unidad `systemd --user`, `Restart=always`).
 
 ## 15. Skills
 
@@ -601,7 +615,7 @@ Una sola fuente en `relay/skills/` (formato `SKILL.md`, común a ambos agentes);
 |---|---|
 | Ventana (Mac) | Nativo de herdr-app: sonido + toast cuando un agente queda `blocked` o termina sin que lo estés mirando. Configurable en `settings.json → sounds`. |
 | Celular | `relay-bot` (solo jobs de iris). |
-| Log | `~/.local/state/relay/logs/relay.log` en cada nodo. |
+| Log | `~/.local/state/relay/logs/relay.log` en cada nodo (rota con `relay gc`). |
 
 ## 17. Recursos
 
@@ -647,7 +661,7 @@ iris: 15 GB RAM, 4 cores. `MAX_WORKERS=2` por defecto; review y fix ocupan slot.
 | F4 | `switch-remote/local`, `pack-context`, `relay-handover`, WIP | Ida y vuelta Mac↔iris sin perder cambios ni contexto · ✔ 2026-12-18 · 109 tests (dos "máquinas" con hc falsos separados) + E2E real en sandbox (§19.3) |
 | F5 | `relay pr`, loop self, `adversarial-review`, `pr-resolve-comments`, `followup-tickets`, `merge()`, need-input | PR de prueba recorre LGTM, MINOR→tickets, MAJOR→need-input · ✔ 2026-12-19 · 123 tests (gh falso, loop completo con agente falso por rol) + E2E real con GitHub (§19.4) |
 | F6 | Modo other + `relay-poll.timer` | Review humano real dispara fix y merge · ✔ 2026-12-21 · 129 tests (reviews de personas en el gh falso) + E2E real con un revisor del equipo (§19.6) |
-| F7 | Hardening: rotación de logs, `relay doctor`, docs de uso | — |
+| F7 | Hardening: `relay gc` (rotación y retención), `relay doctor`, recuperación de jobs colgados, `/dispatch` y `/sync` en el bot, guía de uso (`docs/usage.md`) | `relay doctor --remote` sin problemas en Mac e iris; un job sin worker se cierra solo; gc limpia el estado sin tocar lo vivo · ✔ 2026-12-21 · 139 tests |
 | F8 | Economía: costo por job, niveles de modelo/esfuerzo, cascada, experimento de índice de código (§19.5) | Cada job registra tokens, costo y nivel; un ticket marcado `effort: low` corre con el nivel barato y escala solo si el review encuentra MAJOR o el fix falla |
 
 ## 19.1 Aprendizajes de F2 (E2E real)

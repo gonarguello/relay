@@ -41,6 +41,8 @@ source "$RELAY_HOME/lib/ask.sh"
 source "$RELAY_HOME/lib/review.sh"
 # shellcheck source=lib/loop.sh
 source "$RELAY_HOME/lib/loop.sh"
+# shellcheck source=lib/gc.sh
+source "$RELAY_HOME/lib/gc.sh"
 
 export RELAY_CMD=worker
 export NO_COLOR=1   # los logs del worker van a archivos
@@ -59,7 +61,7 @@ relay-worker — cola y ejecución de jobs (nodo remoto)
   run-job <archivo.job>         ejecuta un job en primer plano (debug)
   list [--workspace <ws>]       jobs en curso y pendientes
   cancel <JOB_ID>               marca el job como fallido; el supervisor libera el slot
-  info                          JSON con versión, nodo y WORKSPACES_ROOT
+  info                          JSON con versión, commit, nodo y WORKSPACES_ROOT
   ensure-dir <workspace>        crea <WORKSPACES_ROOT>/<workspace> e imprime la ruta
   set-space <workspace> <id>    guarda el space de herdr-app y etiqueta los jobs vivos
   reply [--ask <id>] [--via <canal>] [--by <quién>] [--workspace <ws>] <TICKET> <texto>
@@ -78,7 +80,13 @@ relay-worker — cola y ejecución de jobs (nodo remoto)
                                 self encola la ronda 1
   review [--via <canal>] [--by <quién>] [--workspace <ws>] <TICKET> continue|merge|takeover|status
                                 decide un review en need-input (§13.4)
-  poll                          PRs esperando el review de una persona o el auto-merge (timer)
+  poll                          lo corre relay-poll.timer: recover, PRs esperando el review de
+                                una persona o el auto-merge, gc diario y drain
+  recover                       cierra los jobs cuyo worker ya no existe (reinicio, slot matado)
+  gc [--dry-run]                limpieza del estado (igual que relay gc)
+  dispatch [--workspace <ws>] [--by <quién>] <TICKET> [agente]
+                                encola la implementación desde este nodo (rama ya en origin)
+  sync [--workspace <ws>]       relay sync en los workspaces de este nodo
 EOF
 }
 
@@ -556,18 +564,27 @@ job_run() {
   id=${JOB[JOB_ID]}
   jd=$(job_dir "$id")
   mkdir -p "$jd"
+  # quién lo corre: si este proceso muere (reinicio, slot matado), recover lo detecta
+  proc_id "$$" >"$jd/runner" 2>/dev/null || true
   if (job_execute) >>"$jd/log" 2>&1; then
     result=$(job_agent_status "$id")
   else
     result=''
     job_log "$id" "el job falló antes de terminar (ver log)"
   fi
-  queue_complete "$id" "${result:-failed}"
-  job_log "$id" "fin: ${result:-failed}"
-  job_notify_end "$id" "${result:-failed}"
+  job_finalize "$id" "${result:-failed}"
+}
+
+# job_finalize <job_id> <resultado> — cierra el job en la cola, avisa y sigue el review loop
+# (JOB cargado).
+job_finalize() {
+  local id=$1 result=$2
+  queue_complete "$id" "$result"
+  job_log "$id" "fin: $result"
+  job_notify_end "$id" "$result"
   if job_is_loop "${JOB[TYPE]}"; then
     # el review loop decide el paso siguiente (fix, otra ronda, merge, need-input)
-    (loop_after "${result:-failed}") >>"$jd/log" 2>&1 || job_log "$id" "el review loop falló (ver log)"
+    (loop_after "$result") >>"$(job_dir "$id")/log" 2>&1 || job_log "$id" "el review loop falló (ver log)"
   fi
 }
 
@@ -678,15 +695,128 @@ cmd_cancel() {
     fi
   done
   [[ -f $(queue_dir)/running/$id.job ]] || die "no hay un job $id en curso ni pendiente"
+  if [[ $(job_runner_state "$id") == dead ]]; then
+    job_read "$(queue_dir)/running/$id.job" || die "job ilegible: $id"
+    printf 'failed\n' >"$(job_dir "$id")/status"
+    job_log "$id" "cancelado por el humano"
+    recover_job "$id"
+    log_ok "$id cancelado (su worker ya no existía)"
+    return 0
+  fi
   mkdir -p "$(job_dir "$id")"
   printf 'failed\n' >"$(job_dir "$id")/status"
   job_log "$id" "cancelado por el humano"
   log_ok "$id marcado como fallido; el supervisor libera el slot"
 }
 
+# recover_job <job_id> — cierra un job cuyo worker murió (JOB cargado). Si el agente llegó a
+# hacer `relay finish`, vale su resultado; si no, falla. La terminal, si sigue, queda abierta.
+recover_job() {
+  local id=$1 result jd
+  jd=$(job_dir "$id")
+  result=$(job_agent_status "$id")
+  if [[ -z $result && ! -s $jd/summary ]]; then
+    printf 'el worker que lo supervisaba se cortó (¿reinicio?); para seguir: relay resume %s\n' "${JOB[TICKET]}" >"$jd/summary"
+  fi
+  job_finalize "$id" "${result:-failed}"
+}
+
+# recover — jobs en running/ cuyo worker ya no existe (reinicio del nodo, slot matado): sin
+# esto quedan "corriendo" para siempre y el ticket no acepta jobs nuevos. Lo corre cada poll.
+cmd_recover() {
+  local id n=0
+  queue_init
+  while IFS= read -r id; do
+    [[ -n $id ]] || continue
+    job_read "$(queue_dir)/running/$id.job" || continue
+    job_log "$id" "su worker ya no existe (¿reinicio?): cierro el job"
+    recover_job "$id"
+    n=$((n + 1))
+  done < <(queue_stale_running)
+  JOB=()
+  if ((n)); then log_ok "$n job(s) colgado(s) cerrado(s)"; fi
+  return 0
+}
+
+# relay_workspaces [clave] → nombres de los workspaces de este nodo (los que tienen un docs
+# de relay), filtrados por nombre o por clave de Telegram (tg_ws_key).
+relay_workspaces() {
+  local key=${1:-} d ws
+  for d in "$(cfg_path WORKSPACES_ROOT)"/*/*-docs; do
+    _is_relay_docs "$d" || continue
+    ws=$(basename "$(dirname "$d")")
+    if [[ -n $key && $ws != "$key" && $(tg_ws_key "$ws") != "$key" ]]; then continue; fi
+    printf '%s\n' "$ws"
+  done | sort -u
+}
+
+# dispatch [--workspace <ws>] [--by <quién>] <TICKET> [agente] — encola la implementación
+# desde este nodo (lo usa /dispatch del bot). La rama del ticket con su spec tiene que estar
+# en origin del docs (relay init + push desde la Mac); el workspace se deduce de eso.
+cmd_dispatch() {
+  local key='' by='' ticket agent ws d b branch='' dir id
+  local -a found=() pairs=()
+  while (($#)); do
+    case $1 in
+      --workspace) key=${2:-}; shift 2 ;;
+      --by) by=${2:-}; shift 2 ;;
+      -*) die "opción desconocida: $1" ;;
+      *) break ;;
+    esac
+  done
+  ticket=${1:-} agent=${2:-}
+  ticket_valid "$ticket" || die "uso: relay-worker dispatch [--workspace <ws>] <TICKET> [agente]"
+  queue_init
+  [[ -z $(cmd_active "$ticket") ]] || die "$ticket ya tiene un job ($(cmd_active "$ticket"))"
+  while IFS= read -r ws; do
+    for d in "$(cfg_path WORKSPACES_ROOT)/$ws"/*-docs; do
+      _is_relay_docs "$d" || continue
+      git -C "$d" fetch -q --prune origin 2>/dev/null || true
+      while IFS= read -r b; do
+        [[ -n $b ]] || continue
+        if git_path_exists_at "$d" "origin/$b" "tickets/$ticket/spec.md"; then found+=("$ws"$'\t'"$b"); fi
+      done < <(git -C "$d" for-each-ref --format='%(refname:strip=3)' refs/remotes/origin/ | grep -E "^[a-z]+/$ticket\$" || true)
+    done
+  done < <(relay_workspaces "$key")
+  ((${#found[@]})) || die "no encontré la rama de $ticket con su spec en origin (desde la Mac: relay init $ticket y push de la rama de docs)"
+  ((${#found[@]} == 1)) || die "$ticket aparece en más de un workspace ($(cut -f1 <<<"$(printf '%s\n' "${found[@]}")" | paste -sd, -)): usá el grupo del proyecto"
+  IFS=$'\t' read -r ws branch <<<"${found[0]}"
+  ws_load "$(cfg_path WORKSPACES_ROOT)/$ws"
+  agent=$(agent_resolve "$agent" DEFAULT_AGENT)
+  agent_load "$agent"
+  has_cmd "$AGENT_BIN" || die "el agente $agent no está instalado en este nodo"
+  for b in "${WS_REPOS[@]}"; do
+    dir=$WS_ROOT/$b
+    if git_is_repo "$dir" && git_has_origin "$dir"; then pairs+=("$b=$(g "$dir" remote get-url origin)"); fi
+  done
+  id=$(RELAY_NO_DRAIN=1 cmd_enqueue implement "TICKET=$ticket" "WORKSPACE=$ws" "BRANCH=$branch" "AGENT=$agent" \
+    "DOCS_URL=$(g "$WS_DOCS" remote get-url origin)" "REPO_URLS=$(join_by , "${pairs[@]}")" ORIGIN=bot)
+  job_log "$id" "dispatch desde el nodo remoto${by:+ por $by}"
+  relay_log "dispatch $ticket agent=$agent job=$id${by:+ por $by}"
+  printf '%s: encolado %s con %s (%s, %s)\n' "$ticket" "$id" "$agent" "$ws" "$branch"
+  if [[ -z ${RELAY_NO_DRAIN:-} ]]; then cmd_drain >/dev/null; fi
+}
+
+# sync [--workspace <ws>] — relay sync en los workspaces de este nodo (lo usa /sync del bot):
+# fetch, limpieza de worktrees ya mergeados y ramas activas. En el nodo remoto sync no toca
+# el checkout de los clones (pueden ser de otro agente).
+cmd_sync() {
+  local key=${2:-} ws rc=0 n=0
+  if [[ ${1:-} != --workspace ]]; then key=''; fi
+  while IFS= read -r ws; do
+    n=$((n + 1))
+    printf 'workspace %s\n' "$ws"
+    (cd "$(cfg_path WORKSPACES_ROOT)/$ws" && "$RELAY_HOME/bin/relay" sync 2>&1) || rc=1
+    printf '\n'
+  done < <(relay_workspaces "$key")
+  ((n)) || log_info "no hay workspaces de relay en $(cfg_path WORKSPACES_ROOT)"
+  return "$rc"
+}
+
 cmd_info() {
   jq -n --arg v "$RELAY_VERSION" --arg n "$(cfg NODE)" --arg r "$(cfg_path WORKSPACES_ROOT)" \
-    '{version: $v, node: $n, workspaces_root: $r}'
+    --arg c "$(git -C "$RELAY_HOME" rev-parse --short HEAD 2>/dev/null || true)" \
+    '{version: $v, commit: $c, node: $n, workspaces_root: $r}'
 }
 
 cmd_ensure_dir() {
@@ -1121,12 +1251,13 @@ _cancel_ticket_jobs() {
   JOB=()
 }
 
-# poll — lo corre relay-poll.timer cada POLL_INTERVAL (§13.3): PRs esperando el review de una
-# persona (waiting-review) o el auto-merge (merging). Al final despierta la cola por si quedó
-# algún job sin slot (red de seguridad).
+# poll — lo corre relay-poll.timer cada POLL_INTERVAL (§13.3): cierra jobs colgados (recover),
+# revisa PRs esperando el review de una persona (waiting-review) o el auto-merge (merging),
+# limpia el estado una vez por día (gc) y despierta la cola por si quedó algún job sin slot.
 cmd_poll() {
   local f t st
   queue_init
+  cmd_recover
   for f in "$(relay_state_dir)"/reviews/*.json; do
     [[ -f $f ]] || continue
     st=$(jq -r .status "$f")
@@ -1144,6 +1275,7 @@ cmd_poll() {
       esac
     ) || relay_log "poll $t: falló"
   done
+  gc_maybe
   if [[ -z ${RELAY_NO_DRAIN:-} ]]; then cmd_drain >/dev/null; fi
 }
 
@@ -1183,6 +1315,10 @@ main() {
     review-start) cmd_review_start "$@" ;;
     review) cmd_review "$@" ;;
     poll) cmd_poll "$@" ;;
+    recover) cmd_recover ;;
+    gc) gc_run "$@" ;;
+    dispatch) cmd_dispatch "$@" ;;
+    sync) cmd_sync "$@" ;;
     *) die "comando desconocido: $cmd (ver relay-worker help)" ;;
   esac
 }

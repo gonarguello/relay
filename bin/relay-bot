@@ -41,6 +41,7 @@ relay-bot — Telegram para el nodo remoto
   chat-id    muestra los chats que le escribieron al bot (para configurar TELEGRAM_CHAT_ID)
   test       envía un mensaje de prueba a TELEGRAM_CHAT_ID
   flush      envía las notificaciones pendientes y sale
+  prune      limpia msgmap.json (lo hace solo el servicio una vez por día)
   poll       procesa los mensajes recibidos una vez y sale
 
 Config en machine.conf (chmod 600):
@@ -154,6 +155,25 @@ msgmap_set() { # <filtro> [args jq…] — solo lo escribe el loop de salida
   f=$(msgmap_file)
   [[ -f $f ]] || echo '{"msgs":{},"asks":{}}' >"$f"
   jq "$@" "$filter" "$f" | write_atomic "$f"
+}
+
+# Saca del mapa los mensajes de preguntas cuyo job ya no existe (relay gc) y de reviews sin
+# estado. Lo corre el loop de salida (el único que escribe el mapa) una vez por día.
+msgmap_prune() {
+  local f a asks reviews
+  f=$(msgmap_file)
+  [[ -f $f ]] || return 0
+  asks=$(jq -r '[(.asks | keys[]), (.msgs[] | .ask // empty)] | unique[]' "$f" 2>/dev/null |
+    while IFS= read -r a; do if ask_find "$a" >/dev/null 2>&1; then printf '%s\n' "$a"; fi; done |
+    jq -Rsc 'split("\n") | map(select(. != ""))')
+  reviews=$(for a in "$(relay_state_dir)"/reviews/*.json; do if [[ -f $a ]]; then basename "$a" .json; fi; done |
+    jq -Rsc 'split("\n") | map(select(. != ""))')
+  # shellcheck disable=SC2016 # variables de jq
+  jq --argjson a "$asks" --argjson r "$reviews" '
+    .asks |= with_entries(select(.key as $k | $a | index($k)))
+    | .msgs |= with_entries(select(
+        (.value.ask // null) as $x | (.value.review // null) as $y
+        | ($x != null and ($a | index($x))) or ($y != null and ($r | index($y)))))' "$f" | write_atomic "$f"
 }
 
 send_notification() { # <archivo> → 0 enviado o descartable, 1 reintentar
@@ -271,6 +291,8 @@ relay-bot
 /reply TICKET texto — responde la pregunta del ticket
 /logs TICKET — últimas líneas de la terminal del agente
 /review TICKET continue|merge|takeover — decide un review que frenó
+/dispatch TICKET [agente] — implementa el ticket en este nodo (rama y spec ya en origin)
+/sync — fetch y limpieza de worktrees mergeados en los workspaces de este nodo
 /id — tu ID de usuario y el de este chat
 HELP
 }
@@ -303,6 +325,23 @@ do_command() { # <texto> <message_id> <from-id>
         return 0
       fi
       do_review "$ticket" "$action" "$mid"
+      ;;
+    /dispatch)
+      read -r ticket action _ <<<"$rest"
+      if ! ticket_valid "${ticket:-}" || [[ -n ${action:-} && ! $action =~ ^[a-z][a-z0-9_-]*$ ]]; then
+        send "$U_CHAT" "Uso: /dispatch TICKET [agente]" "$mid" >/dev/null
+        return 0
+      fi
+      if out=$("$WORKER" dispatch "${scope[@]}" --by "$U_BY" "$ticket" ${action:+"$action"} 2>&1); then
+        send "$U_CHAT" "$(plain <<<"$out")" "$mid" >/dev/null
+      else
+        send "$U_CHAT" "No se pudo: $(plain <<<"$out" | grep -v '^$' | tail -n 1)" "$mid" >/dev/null
+      fi
+      ;;
+    /sync)
+      out=$("$WORKER" sync "${scope[@]}" 2>&1 || true)
+      out=$(plain <<<"$out" | grep -v '^$' || true)
+      send "$U_CHAT" "${out:-Sin cambios.}" "$mid" >/dev/null
       ;;
     /logs)
       ticket=${rest%% *}
@@ -410,8 +449,13 @@ cmd_run() {
   mkdir -p "$(bot_dir)" "$(notify_dir)"
   relay_log "bot: iniciado"
   (
+    local pruned=0
     while :; do
       flush_once || true
+      if (($(date +%s) - pruned > 86400)); then
+        msgmap_prune || relay_log "bot: no pude limpiar msgmap.json"
+        pruned=$(date +%s)
+      fi
       sleep "${RELAY_BOT_FLUSH_INTERVAL:-2}"
     done
   ) &
@@ -454,6 +498,7 @@ main() {
     test) cmd_test ;;
     flush) load_token; load_chat; mkdir -p "$(bot_dir)"; flush_once ;;
     poll) load_token; load_chat; mkdir -p "$(bot_dir)"; poll_once "${1:-0}" ;;
+    prune) msgmap_prune ;;
     *) die "comando desconocido: $cmd (ver relay-bot help)" ;;
   esac
 }

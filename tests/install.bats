@@ -68,3 +68,55 @@ setup() {
   [ "$(jq -r --arg p "$root" '.projects[$p].hasTrustDialogAccepted // "none"' "$HOME/.claude.json")" = none ]
   [ -f "$RELAY_CONFIG_DIR/machine.conf" ]
 }
+
+# relay_source — repo de relay de prueba con el árbol actual (get.sh lo clona como si fuera GitHub)
+relay_source() {
+  SRC=$TEST_ROOT/relay-src
+  mkdir -p "$SRC"
+  tar -C "$RELAY_HOME" --exclude .git -cf - . | tar -C "$SRC" -xf -
+  git -C "$SRC" init -q
+  git -C "$SRC" add -A
+  git -C "$SRC" commit -q -m "relay"
+  mkdir -p "$TEST_ROOT/share"
+  export RELAY_REPO=$SRC RELAY_DIR=$(cd -P "$TEST_ROOT/share" && pwd)/relay   # ruta física (/var → /private/var)
+}
+
+@test "get.sh por un pipe clona relay, corre install.sh y guarda las opciones" {
+  relay_source
+  run sh -c "cat '$RELAY_HOME/get.sh' | sh -s -- --bin-dir '$BIN'"
+  [ "$status" -eq 0 ]
+  [[ $output == *"clonando relay en $RELAY_DIR"* ]]
+  [ "$(readlink "$BIN/relay")" = "$RELAY_DIR/bin/relay" ]
+  [ "$(cat "$RELAY_STATE_DIR/install-args")" = "--bin-dir
+$BIN" ]
+  # de nuevo: actualiza el clone en vez de clonar
+  echo "# nuevo" >>"$SRC/README.md" && git -C "$SRC" commit -q -am "nuevo"
+  run sh "$RELAY_HOME/get.sh" --bin-dir "$BIN"
+  [ "$status" -eq 0 ]
+  [[ $output == *"actualizando $RELAY_DIR"* ]]
+  [ "$(git -C "$RELAY_DIR" rev-parse HEAD)" = "$(git -C "$SRC" rev-parse HEAD)" ]
+  # con cambios locales no lo toca
+  echo x >>"$RELAY_DIR/README.md"
+  run sh "$RELAY_HOME/get.sh" --bin-dir "$BIN"
+  [ "$status" -ne 0 ]
+  [[ $output == *"tiene cambios locales"* ]]
+}
+
+@test "relay update trae lo nuevo y repite la instalación con las mismas opciones" {
+  relay_source
+  sh "$RELAY_HOME/get.sh" --bin-dir "$BIN" >/dev/null 2>&1
+  run env -u RELAY_HOME "$BIN/relay" update
+  [ "$status" -eq 0 ]
+  [[ $output == *"ya está al día"* ]]
+  echo "# nuevo" >>"$SRC/README.md" && git -C "$SRC" commit -q -am "nuevo"
+  run env -u RELAY_HOME "$BIN/relay" update
+  [ "$status" -eq 0 ]
+  [[ $output == *"(1 commit(s))"* ]]
+  [[ $output == *"reinstalando: install.sh --bin-dir $BIN"* ]]
+  [[ $output == *"instalado"* ]]
+  [ "$(git -C "$RELAY_DIR" rev-parse HEAD)" = "$(git -C "$SRC" rev-parse HEAD)" ]
+  echo x >>"$RELAY_DIR/README.md"
+  run env -u RELAY_HOME "$BIN/relay" update
+  [ "$status" -ne 0 ]
+  [[ $output == *"tiene cambios locales"* ]]
+}

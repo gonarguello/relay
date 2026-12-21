@@ -21,16 +21,19 @@ en los dos nodos: relay no los frena a mitad de camino para pedir permisos.
 
 ## 2. Instalación
 
-Cloná el repo de relay en cada máquina y corré el instalador. Es idempotente: se vuelve a
-correr después de cada `git pull`.
+Un comando en cada máquina. Clona relay en `~/.local/share/relay` y corre su `install.sh`
+con las opciones que le pases (es idempotente):
 
 ```sh
 # en tu máquina
-./install.sh --agents
+curl -fsSL https://raw.githubusercontent.com/gonarguello/relay/main/get.sh | bash -s -- --agents
 
 # en el server
-./install.sh --node remote --agents --poll --bot
+curl -fsSL https://raw.githubusercontent.com/gonarguello/relay/main/get.sh | bash -s -- --node remote --agents --poll --bot
 ```
+
+`RELAY_REF=v1.0` antes de `bash` fija una versión; `RELAY_DIR` cambia dónde queda el código.
+Si ya tenés un clone del repo (para desarrollar), `./install.sh …` desde ahí hace lo mismo.
 
 | Opción | Qué hace |
 |---|---|
@@ -227,9 +230,9 @@ En un grupo, los comandos ven solo los tickets de ese proyecto.
 Para actualizar relay:
 
 ```sh
-git pull && ./install.sh [mismas opciones]          # en cada máquina
-systemctl --user restart relay-bot                   # en el server, si corre el bot
-relay doctor --remote                                # confirma que los dos tienen el mismo commit
+relay update             # esta máquina: trae lo nuevo y reinstala con las mismas opciones
+relay update --remote    # el server (reinicia relay-bot y el timer si estaban)
+relay doctor --remote    # confirma que los dos tienen el mismo commit
 ```
 
 ## 8. Problemas comunes

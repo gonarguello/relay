@@ -80,6 +80,7 @@ Agentes
 Mantenimiento
   doctor [--remote]                   diagnóstico de esta máquina (y del nodo remoto)
   gc [--dry-run]                      rota el log y limpia jobs y reviews viejos
+  update [--ref <ref>] [--remote]     trae la última versión de relay y reinstala
 
 Opciones globales
   -h, --help                  esta ayuda

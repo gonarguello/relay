@@ -33,11 +33,13 @@ Uso: ./install.sh [--node local|remote] [--bin-dir <dir>] [--agents] [--bot] [--
   --poll       (solo remoto, Linux) instala y arranca relay-poll.timer: cada POLL_INTERVAL
                revisa los PRs en review de una persona (modo other) y los auto-merge
   --check      solo verifica dependencias; no modifica nada
+  (las opciones de la última instalación quedan guardadas: relay update las repite)
   --uninstall  revierte lo que agregó relay (symlinks, skills, confianza). Conserva
                machine.conf, el estado y los backups.
 EOF
 }
 
+orig_args=("$@")
 node=local
 bin_dir="$HOME/.local/bin"
 check_only=0
@@ -155,6 +157,11 @@ case ":$PATH:" in
   *":$bin_dir:"*) ;;
   *) log_warn "$bin_dir no está en tu PATH; agregalo en tu perfil de shell" ;;
 esac
+# los comandos arrancan con `#!/usr/bin/env bash`: el bash del PATH tiene que ser >= 5
+path_bash=$(env bash -c 'echo "${BASH_VERSINFO[0]}"' 2>/dev/null || echo 0)
+if ((path_bash < 5)); then
+  log_warn "el bash del PATH ($(command -v bash)) es anterior a 5: poné el de Homebrew antes en el PATH (p. ej. /opt/homebrew/bin)"
+fi
 
 # --- configuración de la máquina --------------------------------------------------
 conf_dir=$(relay_config_dir)
@@ -245,5 +252,6 @@ if ((with_poll)); then
   fi
 fi
 
-log_ok "relay $RELAY_VERSION instalado"
+printf '%s\n' "${orig_args[@]}" | grep -v '^$' >"$state/install-args" || true
+log_ok "relay $RELAY_VERSION instalado ($(git -C "$RELAY_HOME" rev-parse --short HEAD 2>/dev/null || echo "sin git") en $RELAY_HOME)"
 log_info "verificalo con: relay doctor$([[ $node == local ]] && printf ' --remote')"

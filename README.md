@@ -16,7 +16,7 @@ persona, merge y tickets de seguimiento. Usa herdr-app/`hc`, Git, `git worktree`
 | F2–F3 | cola remota, `dispatch`, `finish`, preguntas, `reply`, park/resume, bot de Telegram | ✔ |
 | F4 | `switch-remote`, `switch-local`, `resume`, handover y WIP | ✔ |
 | F5–F6 | `relay pr`, review loop por agentes y por una persona, merge, seguimiento | ✔ |
-| F7 | `relay doctor`, `relay gc`, recuperación de jobs colgados, `/dispatch` y `/sync` en el bot, guía de uso | ✔ |
+| F7 | `relay doctor`, `relay gc`, recuperación de jobs colgados, `/dispatch` y `/sync` en el bot, instalación en una línea y `relay update`, guía de uso | ✔ |
 | F8 | economía: costo por job, niveles de modelo y esfuerzo (propuesta) | pendiente |
 
 ## Instalación rápida
@@ -25,10 +25,16 @@ Requiere bash ≥ 5 (en macOS: `brew install bash`), git ≥ 2.38, jq y hc; en e
 gh, flock, curl y systemd.
 
 ```sh
-./install.sh --agents                            # tu máquina
-./install.sh --node remote --agents --poll --bot # el server
-relay doctor --remote                            # verifica las dos
+# tu máquina
+curl -fsSL https://raw.githubusercontent.com/gonarguello/relay/main/get.sh | bash -s -- --agents
+# el server
+curl -fsSL https://raw.githubusercontent.com/gonarguello/relay/main/get.sh | bash -s -- --node remote --agents --poll --bot
+# verificá las dos (desde tu máquina)
+relay doctor --remote
 ```
+
+El código queda en `~/.local/share/relay`; `relay update` (y `relay update --remote`) lo
+actualiza. Para desarrollar, cloná el repo y corré `./install.sh` desde ahí.
 
 ## Uso en una línea por paso
 

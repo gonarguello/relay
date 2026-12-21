@@ -105,6 +105,7 @@ relay/
 │   └── prompts/{implement,resume,review,fix,followup,park}.md
 ├── systemd/             # relay-bot.service, relay-poll.{service,timer}
 ├── tests/               # bats-core; hc/gh/git remoto mockeados por PATH
+├── get.sh                      # instalación en una línea: clona en ~/.local/share/relay y corre install.sh
 ├── install.sh
 └── docs/design.md
 ```
@@ -459,6 +460,9 @@ Diagnóstico de la máquina: dependencias (versiones, `gh auth`, `hc` responde),
 
 ### 10.16 `relay gc [--dry-run]` — Local y remoto (F7)
 Ver retención en §7.
+
+### 10.17 Instalación y `relay update [--ref <ref>] [--remote]` (F7)
+`curl -fsSL https://raw.githubusercontent.com/gonarguello/relay/main/get.sh | bash -s -- <opciones de install.sh>`: `get.sh` es sh portable; busca un bash ≥ 5 (PATH o Homebrew), clona o actualiza (solo fast-forward, nunca con cambios locales) `RELAY_REPO` en `RELAY_DIR` (default `~/.local/share/relay`) en `RELAY_REF` (default `main`) y ejecuta su `install.sh`. `install.sh` guarda sus argumentos en `<estado>/install-args`; `relay update` hace fetch, avanza la rama (o cambia a `--ref`), y si hubo cambios ejecuta el `install.sh` nuevo con esos argumentos (que reinicia bot y timer si estaban). `--remote` lo corre en el nodo remoto vía `hc exec`. El repo es público desde 2026-12-21 (historial anonimizado: autor noreply, sin nombres de proyectos ni personas).
 
 ## 11. Checkpoint WIP y restore
 

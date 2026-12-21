@@ -129,7 +129,9 @@ wizard_env() {
   printf '#!/bin/sh\necho "$*" >>"%s/systemctl.log"\nexit 0\n' "$TEST_ROOT" >"$TEST_ROOT/sysbin/systemctl"
   printf '#!/bin/sh\necho yes\n' >"$TEST_ROOT/sysbin/loginctl"
   chmod +x "$TEST_ROOT/sysbin/"*
-  export PATH="$TEST_ROOT/sysbin:$RELAY_HOME/tests/fakes:$PATH"
+  # PATH mínimo: sin los agentes reales de la máquina (solo el claude falso)
+  export PATH="$TEST_ROOT/sysbin:$RELAY_HOME/tests/fakes:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  ! command -v codex >/dev/null
 }
 
 @test "asistente en la computadora: rol, carpeta, server de hc y agentes" {

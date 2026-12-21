@@ -394,6 +394,8 @@ run_loop() {
   remote "$W" poll
   [ "$(rstate .status)" = merged ]
   [ "$(pr_json acme-api 1 | jq -r .state)" = MERGED ]
+  [ "$(labels_of acme-api 1)" = relay ]
+  [ -z "$(next_job)" ] # aprobó sin notas: no hay followup
   [[ $(show acme-docs main tickets/ACME-1/review/fix-1.md) == *"relay-fix round=1"* ]]
   ! remote_has_branch acme-docs feat/ACME-1
 }
@@ -429,9 +431,19 @@ run_loop() {
   gh_review acme-api 1 juanperez-gh APPROVED "" '[]' "$old"
   remote "$W" poll
   [ "$(rstate .status)" = waiting-review ]
-  gh_review acme-api 1 juanperez-gh APPROVED "dale"
+  # aprueba con una nota: pasa a pendiente (MINOR) y se crea un ticket de seguimiento
+  gh_review acme-api 1 juanperez-gh APPROVED "dale; queda para después la notación científica <!-- bot -->"
   remote "$W" poll
+  [ "$(rstate .status)" = followup ]
+  [ "$(rstate .round)" = 3 ]
+  [ "$(rstate '.pending | join(",")')" = R3-1 ]
+  [ "$(labels_of acme-api 1)" = relay ]
+  run_loop
   [ "$(rstate .status)" = merged ]
+  grep -q 'Hallazgos pendientes: R3-1' "$RHC/followup.prompt"
+  r3=$(show acme-docs main tickets/ACME-1/review/review-3.md)
+  [[ $r3 == *"Aprobado por @juanperez-gh"* && $r3 == *"- [MINOR] R3-1 \`acme-api#1\` — dale; queda para después la notación científica ("* ]]
+  [[ $(show acme-docs main tickets/ACME-900/spec.md) == *"seguimiento de ACME-1"* ]]
 }
 
 @test "other: si alguien mergea el PR a mano, poll cierra docs; si lo cierra, need-input" {

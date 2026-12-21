@@ -293,57 +293,75 @@ loop_poll_other() {
   elif ((${#changed[@]})); then
     loop_human_changes "${changed[@]}"
   elif ((approved + merged == n)); then
-    loop_log "@$who aprobó todos los PRs"
-    lnotify info "👍 @$who aprobó: mergeando"
-    loop_merge
+    local -a open=()
+    for i in "${!LP_REPO[@]}"; do open+=("$i"); done
+    loop_human_approval "${open[@]}"
   fi
 }
 
-# loop_human_changes <índice-de-PR…> — convierte los comentarios de la persona (desde el último
-# ciclo) en un review de relay (cada comentario, un [MAJOR]) y encola el fix.
-loop_human_changes() {
-  local t=$LT who seen new_seen r max f i pr revs rv cm k=0 id
+# loop_human_review <ronda> <tag> <veredicto> <estados> <índice-de-PR…> — escribe el review de
+# relay con los comentarios de la persona desde el último ciclo (cuerpo de cada review en esos
+# estados y sus comentarios en el código), uno por hallazgo con ese tag. Deja en HR_K la
+# cantidad de hallazgos y en HR_SEEN la fecha del review más nuevo procesado.
+HR_K=0 HR_SEEN=''
+loop_human_review() {
+  local r=$1 tag=$2 verdict=$3 states=$4 t=$LT who seen f i pr revs rv cm id max
+  shift 4
   who=$(rstate_get "$t" .reviewer)
   seen=$(rstate_get "$t" .seen_at)
-  new_seen=$seen
-  r=$(rstate_get "$t" .round)
-  r=$((${r:-0} + 1))
   max=$(rstate_get "$t" .max)
+  HR_K=0 HR_SEEN=$seen
   f=$(human_review_file "$t" "$r")
   mkdir -p "${f%/*}"
   {
-    printf '<!-- relay-review round=%s verdict=CHANGES -->\n' "$r"
-    printf '## Review de @%s · ronda %s/%s\n\n' "$who" "$r" "$max"
-    printf 'Lo escribió una persona en GitHub; relay pasó cada comentario a un hallazgo.\n\n'
+    printf '<!-- relay-review round=%s verdict=%s -->\n' "$r" "$verdict"
+    if [[ $verdict == LGTM ]]; then
+      printf '## Aprobado por @%s · notas para seguimiento\n\n' "$who"
+      printf 'Lo escribió una persona en GitHub al aprobar; relay pasó cada comentario a un hallazgo.\n\n'
+    else
+      printf '## Review de @%s · ronda %s/%s\n\n' "$who" "$r" "$max"
+      printf 'Lo escribió una persona en GitHub; relay pasó cada comentario a un hallazgo.\n\n'
+    fi
     for i in "$@"; do
       pr="${LP_REPO[$i]}#${LP_NUM[$i]}"
       revs=$(gh_pr_reviews "${LP_SLUG[$i]}" "${LP_NUM[$i]}") || continue
       while IFS= read -r rv; do
-        [[ $(jq -r .submitted_at <<<"$rv") > $new_seen ]] && new_seen=$(jq -r .submitted_at <<<"$rv")
-        if [[ -n $(jq -r '.body | gsub("\\s"; "")' <<<"$rv") ]]; then
-          k=$((k + 1))
+        if [[ $(jq -r .submitted_at <<<"$rv") > $HR_SEEN ]]; then HR_SEEN=$(jq -r .submitted_at <<<"$rv"); fi
+        if [[ -n $(jq -r '.body | gsub("<!--.*?-->"; "") | gsub("\\s"; "")' <<<"$rv") ]]; then
+          HR_K=$((HR_K + 1))
           # shellcheck disable=SC2016 # backticks de markdown
-          printf -- '- [MAJOR] R%s-%s `%s` — %s ([review](%s))\n' "$r" "$k" "$pr" \
+          printf -- '- [%s] R%s-%s `%s` — %s ([review](%s))\n' "$tag" "$r" "$HR_K" "$pr" \
             "$(jq -r .body <<<"$rv" | human_oneline)" "$(jq -r .url <<<"$rv")"
         fi
         id=$(jq -r .id <<<"$rv")
         while IFS= read -r cm; do
-          k=$((k + 1))
+          HR_K=$((HR_K + 1))
           # shellcheck disable=SC2016 # backticks de markdown
-          printf -- '- [MAJOR] R%s-%s `%s` `%s:%s` — %s ([comentario](%s))\n' "$r" "$k" "$pr" \
+          printf -- '- [%s] R%s-%s `%s` `%s:%s` — %s ([comentario](%s))\n' "$tag" "$r" "$HR_K" "$pr" \
             "$(jq -r .path <<<"$cm")" "$(jq -r '.line // "?"' <<<"$cm")" \
             "$(jq -r .body <<<"$cm" | human_oneline)" "$(jq -r .url <<<"$cm")"
         done < <(gh_review_comments "${LP_SLUG[$i]}" "${LP_NUM[$i]}" "$id" | jq -c '.[]')
-      done < <(jq -c --arg u "$who" --arg s "$seen" '.[] | select((.login | ascii_downcase) == ($u | ascii_downcase)
-        and .submitted_at > $s and (.state == "CHANGES_REQUESTED" or .state == "COMMENTED"))' <<<"$revs")
+      done < <(jq -c --arg u "$who" --arg s "$seen" --arg st "$states" '.[] | select((.login | ascii_downcase) == ($u | ascii_downcase)
+        and .submitted_at > $s and (.state as $x | $st | split(" ") | index($x)))' <<<"$revs")
     done
-    if ((k == 0)); then
-      k=1
-      printf -- '- [MAJOR] R%s-1 — @%s pidió cambios sin comentarios: no hay nada concreto que corregir.\n' "$r" "$who"
+    if ((HR_K == 0)) && [[ $verdict != LGTM ]]; then
+      HR_K=1
+      printf -- '- [%s] R%s-1 — @%s pidió cambios sin comentarios: no hay nada concreto que corregir.\n' "$tag" "$r" "$who"
     fi
   } >"$f"
+  if ((HR_K == 0)); then rm -f "$f"; fi
+}
+
+# loop_human_changes <índice-de-PR…> — pidió cambios: cada comentario es un [MAJOR] y se encola el fix.
+loop_human_changes() {
+  local t=$LT who r max id
+  who=$(rstate_get "$t" .reviewer)
+  r=$(rstate_get "$t" .round)
+  r=$((${r:-0} + 1))
+  max=$(rstate_get "$t" .max)
+  loop_human_review "$r" MAJOR CHANGES "CHANGES_REQUESTED COMMENTED" "$@"
   # shellcheck disable=SC2016
-  rstate_update "$t" '.round = ($r | tonumber) | .seen_at = $s | .verdict = "CHANGES"' --arg r "$r" --arg s "$new_seen"
+  rstate_update "$t" '.round = ($r | tonumber) | .seen_at = $s | .verdict = "CHANGES"' --arg r "$r" --arg s "$HR_SEEN"
   if ((r > max)); then
     need_input "@$who pidió cambios otra vez (ronda $r; el máximo es $max rondas de correcciones)." fix "$r"
     return 0
@@ -352,8 +370,32 @@ loop_human_changes() {
   rstate_update "$t" '.status = "reviewing"'
   loop_labels +relay:reviewing -relay:waiting-review
   id=$(loop_enqueue fix "$r")
-  loop_log "@$who pidió cambios ($k comentario(s)): encolado el fix de la ronda $r: $id"
-  lnotify info "👀 @$who pidió cambios ($k comentario(s)): arranco las correcciones (ronda $r/$max)"
+  loop_log "@$who pidió cambios ($HR_K comentario(s)): encolado el fix de la ronda $r: $id"
+  lnotify info "👀 @$who pidió cambios ($HR_K comentario(s)): arranco las correcciones (ronda $r/$max)"
+}
+
+# loop_human_approval <índice-de-PR…> — aprobó: lo que escribió al aprobar (y en comentarios
+# desde el último ciclo) son [MINOR] pendientes → followup después del merge, como un LGTM
+# con MINORs en modo self.
+loop_human_approval() {
+  local t=$LT who r msg
+  local -a ids=()
+  who=$(rstate_get "$t" .reviewer)
+  r=$(rstate_get "$t" .round)
+  r=$((${r:-0} + 1))
+  loop_human_review "$r" MINOR LGTM "APPROVED COMMENTED" "$@"
+  if ((HR_K > 0)); then
+    mapfile -t ids < <(review_ids "$(human_review_file "$t" "$r")" MINOR)
+    # shellcheck disable=SC2016
+    rstate_update "$t" '.round = ($r | tonumber) | .seen_at = $s | .verdict = "LGTM"' --arg r "$r" --arg s "$HR_SEEN"
+    msg="👍 @$who aprobó con $HR_K nota(s) para seguimiento: mergeando"
+  else
+    msg="👍 @$who aprobó: mergeando"
+  fi
+  loop_log "@$who aprobó todos los PRs ($HR_K nota(s))"
+  lnotify info "$msg"
+  loop_labels -relay:waiting-review
+  loop_merge "${ids[@]}"
 }
 
 # stdin → una línea (sin comentarios HTML, saltos ni espacios repetidos), hasta 600 caracteres
@@ -419,7 +461,7 @@ loop_check_merged() {
     fi
     return 0
   fi
-  loop_labels -relay:merging -relay:reviewing -relay:need-input
+  loop_labels -relay:merging -relay:reviewing -relay:need-input -relay:waiting-review
   loop_log "PRs de código mergeados"
   loop_after_code_merged
 }

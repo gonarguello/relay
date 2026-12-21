@@ -217,7 +217,7 @@ job_execute() {
   ((${#repos[@]})) || die "no hay ningún repo de código disponible para el ticket"
   job_log "$id" "directorio del ticket: $tdir (repos: ${repos[*]})"
   ticket_locate "$t"
-  if [[ ${JOB[TYPE]} == fix ]]; then loop_stage_review "$t" "${JOB[ROUND]:-0}"; fi
+  if [[ ${JOB[TYPE]} == fix || ${JOB[TYPE]} == followup ]]; then loop_stage_review "$t" "${JOB[ROUND]:-0}"; fi
   if [[ ${JOB[RESTORE]:-} == 1 ]]; then
     # viene de otra máquina: aplicar lo que no estaba commiteado (origin/relay-wip/<T>)
     local d res

@@ -1,6 +1,6 @@
 # relay — Documento de diseño
 
-> Estado: v0.8 · 2026-12-19 · F0–F5 completadas; F6 implementada (modo other + relay-poll.timer), falta su E2E con un revisor real; F8 (economía) propuesta — ver §10.11, §13.3, §19
+> Estado: v0.9 · 2026-12-19 · F0–F6 completadas (F6: review de una persona por poll); F8 (economía) propuesta — ver §10.11, §13.3, §19
 > Alcance: spec de implementación. Lo que acá no está definido no se implementa sin actualizar este documento.
 
 ## 1. Objetivo
@@ -524,7 +524,7 @@ Cada `POLL_INTERVAL`, PRs con `relay:waiting-review`: `CHANGES_REQUESTED` más n
 - **Timer**: `install.sh --node remote --poll` instala `relay-poll.{service,timer}` (systemd `--user`, `OnUnitActiveSec=POLL_INTERVAL`). `relay-worker poll` recorre `reviews/*.json` en `waiting-review` (modo other) o `merging` (auto-merge esperando checks, también en modo self), saltea los tickets con un job activo y al final despierta la cola (red de seguridad).
 - **Quién cuenta**: solo los reviews del `<handle>` asignado (`relay pr --reviewer <alias>` → team.conf), sin distinguir mayúsculas. Los de otras personas no mueven el loop. `seen_at` (inicio del pedido o último ciclo procesado) evita reprocesar un pedido de cambios viejo.
 - **Pedido de cambios** (el último review decisivo de la persona en algún PR es `CHANGES_REQUESTED` posterior a `seen_at`): relay convierte cada comentario suyo desde el último ciclo (cuerpo del review y comentarios en el código, de reviews `CHANGES_REQUESTED` y `COMMENTED`) en un hallazgo `[MAJOR] R<R>-<n>` con el repo, `archivo:línea`, el texto en una línea y el link. Lo escribe en `state/reviews/<T>/review-<R>.md`; el job `fix` lo copia al docs del ticket antes de lanzar al fixer y queda versionado con `fix-<R>.md`. Al terminar el fix, relay publica la respuesta en los PRs, vuelve a pedir review a la persona y pasa a `waiting-review`.
-- **Aprobación**: todos los PRs abiertos tienen como último review decisivo de la persona un `APPROVED` **sobre la punta actual** (`commit_id == headRefOid`); una aprobación anterior al último fix no alcanza. Entonces `merge()` sin pendientes.
+- **Aprobación**: todos los PRs abiertos tienen como último review decisivo de la persona un `APPROVED` **sobre la punta actual** (`commit_id == headRefOid`); una aprobación anterior al último fix no alcanza. Lo que la persona escribió al aprobar (y en reviews `COMMENTED` desde el último ciclo) pasa a hallazgos `[MINOR]` en `review-<R+1>.md` y queda pendiente: `merge()` y después followup, como un LGTM con MINORs en modo self. Aprobar sin texto → merge sin followup.
 - **Rondas**: en modo other `MAX_REVIEW_ROUNDS` cuenta ciclos de corrección: el pedido de cambios número `max+1` → need-input (`continue` sube `max` y corre ese fix; `merge` manda los comentarios a followup).
 - PR mergeado a mano → se cierra docs como siempre; PR cerrado sin mergear → need-input.
 - **Concurrencia**: `poll`, `relay review` y el cierre de cada job del loop toman un lock por ticket (`locks/review-<T>.lock`; `poll` no espera, saltea).
@@ -646,7 +646,7 @@ iris: 15 GB RAM, 4 cores. `MAX_WORKERS=2` por defecto; review y fix ocupan slot.
 | F3 | Preguntas (`AskUserQuestion` + `relay-ask`), `reply`, park/resume, `relay-bot` + systemd | Pregunta respondida en caliente desde Telegram y desde la Mac; timeout → parked → reply → resume con contexto · ✔ 2026-12-18 · 98 tests (fakes de hc, agente y API de Telegram) + E2E en sandbox (§19.2) |
 | F4 | `switch-remote/local`, `pack-context`, `relay-handover`, WIP | Ida y vuelta Mac↔iris sin perder cambios ni contexto · ✔ 2026-12-18 · 109 tests (dos "máquinas" con hc falsos separados) + E2E real en sandbox (§19.3) |
 | F5 | `relay pr`, loop self, `adversarial-review`, `pr-resolve-comments`, `followup-tickets`, `merge()`, need-input | PR de prueba recorre LGTM, MINOR→tickets, MAJOR→need-input · ✔ 2026-12-19 · 123 tests (gh falso, loop completo con agente falso por rol) + E2E real con GitHub (§19.4) |
-| F6 | Modo other + `relay-poll.timer` | Review humano real dispara fix y merge · implementada 2026-12-19: 127 tests (reviews de personas en el gh falso), timer activo en iris; falta el E2E con un revisor real |
+| F6 | Modo other + `relay-poll.timer` | Review humano real dispara fix y merge · ✔ 2026-12-21 · 129 tests (reviews de personas en el gh falso) + E2E real con un revisor del equipo (§19.6) |
 | F7 | Hardening: rotación de logs, `relay doctor`, docs de uso | — |
 | F8 | Economía: costo por job, niveles de modelo/esfuerzo, cascada, experimento de índice de código (§19.5) | Cada job registra tokens, costo y nivel; un ticket marcado `effort: low` corre con el nivel barato y escala solo si el review encuentra MAJOR o el fix falla |
 
@@ -724,3 +724,18 @@ Surgió del análisis de Jev (`docs/jev.md`): casi todo lo que Jev podría decid
 5. Opcional: la skill `typesafe-ai` para proyectos que construyan con Jev (`install.sh --agents --with typesafe`, vendorizada en un commit fijo, revertible).
 
 Descartado por ahora (sobre-ingeniería): verificación, selección de contexto, ruteo y operación con Jev (veredictos en `docs/jev.md`). Se reconsidera si el costo por job muestra un gasto que estas reglas no resuelven.
+
+## 19.6 Aprendizajes de F6 (E2E con un revisor real)
+
+SBX-16 (seguimiento de SBX-13, spec ya en main → `relay init` la reusa) implementado por Claude en iris; `relay pr SBX-16 --reviewer ana` (otra cuenta de GitHub, colaborador del repo):
+
+| Paso | Resultado |
+|---|---|
+| El revisor pide cambios (review general + comentario en `discount.sh:40`: desborde de 64 bits) | El poll lo tomó en ≤ 2 min, 2 hallazgos `[MAJOR]` → fix de Claude (pasó el cálculo a `bc`) en ~1 min → respuesta por ID en el PR, review pedido de nuevo, `relay:waiting-review` |
+| El revisor deja un comentario y después aprueba | Merge del PR en ≤ 1 min, docs a main, limpieza del ticket |
+
+- **El revisor puede ser una herramienta**: El revisor usó un bot de Codex propio; sus reviews traen comentarios HTML ocultos (`<!-- relay-review:v1 … -->`). relay los quita de los hallazgos (el marcador de relay solo vale a principio de línea, así que no había riesgo de confusión, pero ensuciaba).
+- **`/pulls/N/reviews/<id>/comments` no trae `line`** en GitHub real (el fake sí lo tenía): los comentarios salían como `archivo:?`. Ahora salen de `/pulls/N/comments` filtrados por `pull_request_review_id`.
+- **Una aprobación con texto también es input**: El revisor aprobó escribiendo "queda como seguimiento la regresión con notación científica". La primera versión mergeó sin pendientes y la nota se perdió. Ahora el texto de la aprobación pasa a `[MINOR]` y va a followup.
+- El label `relay:waiting-review` quedaba puesto después del merge; ahora se quita al cerrar.
+- Latencia total dominada por el timer (5 min): del pedido de cambios al fix pusheado ~3 min; de la aprobación al merge ~1 min.

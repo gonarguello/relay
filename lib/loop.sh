@@ -356,10 +356,10 @@ loop_human_changes() {
   lnotify info "👀 @$who pidió cambios ($k comentario(s)): arranco las correcciones (ronda $r/$max)"
 }
 
-# stdin → una línea (sin saltos ni espacios repetidos), hasta 600 caracteres
+# stdin → una línea (sin comentarios HTML, saltos ni espacios repetidos), hasta 600 caracteres
 human_oneline() {
   local s
-  s=$(tr '\r\n\t' '   ' | sed -E 's/ +/ /g; s/^ //; s/ $//')
+  s=$(tr '\r\n\t' '   ' | sed -E 's/<!--([^-]|-[^-]|--[^>])*-->//g; s/ +/ /g; s/^ //; s/ $//')
   if ((${#s} > 600)); then s="${s:0:600}…"; fi
   printf '%s' "$s"
 }

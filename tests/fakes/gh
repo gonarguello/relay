@@ -41,7 +41,7 @@ if [[ $area == api ]]; then
       *) path=$1; shift ;;
     esac
   done
-  [[ $path =~ ^repos/([^/]+/[^/]+)/(issues|pulls)/([0-9]+)(/(labels|requested_reviewers|reviews)(/(.*))?)?$ ]] ||
+  [[ $path =~ ^repos/([^/]+/[^/]+)/(issues|pulls)/([0-9]+)(/(labels|requested_reviewers|reviews|comments)(/(.*))?)?$ ]] ||
     { echo "fake gh api: ruta no soportada: $path" >&2; exit 2; }
   slug=${BASH_REMATCH[1]} num=${BASH_REMATCH[3]} sub=${BASH_REMATCH[5]} arg=${BASH_REMATCH[7]}
   sd="$D/prs/${slug//\//__}"
@@ -63,6 +63,8 @@ if [[ $area == api ]]; then
       jq -e --arg l "$l" 'any(.labels[]; .name == $l)' "$f" >/dev/null || { echo "HTTP 404: Label does not exist" >&2; exit 1; }
       set_f --arg l "$l" '.labels = (.labels | map(select(.name != $l)))' ;;
     GET:labels) out=$(jq '.labels' "$f") ;;
+    GET:comments) # comentarios en el código de todas las reviews, como la API (con pull_request_review_id)
+      out=$(jq '[.reviews // [] | .[] | .id as $r | .comments // [] | .[] | . + {pull_request_review_id: $r}]' "$f") ;;
     GET:reviews)
       if [[ -z $arg ]]; then
         out=$(jq '[.reviews // [] | .[] | del(.comments)]' "$f")

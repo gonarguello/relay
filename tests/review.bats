@@ -360,8 +360,9 @@ run_loop() {
   remote "$W" poll
   [ "$(rstate .status)" = waiting-review ]
   [ -z "$(next_job)" ]
-  gh_review acme-api 1 juanperez-gh CHANGES_REQUESTED "Falta validar el total" \
-    '[{"path":"src/total.sh","line":12,"body":"esto redondea mal\ncon negativos","html_url":"https://x/c1"}]'
+  gh_review acme-api 1 juanperez-gh CHANGES_REQUESTED "Falta validar el total <!-- bot:v1 abc -->" \
+    '[{"path":"src/total.sh","line":12,"body":"esto redondea mal\ncon negativos","html_url":"https://x/c1"},
+      {"path":"src/iva.sh","line":null,"original_line":40,"body":"y esto","html_url":"https://x/c2"}]'
   remote "$W" poll
   [ "$(rstate .status)" = reviewing ]
   [ "$(rstate .round)" = 1 ]
@@ -372,7 +373,9 @@ run_loop() {
   hr=$RELAY_STATE_DIR/reviews/ACME-1/review-1.md
   grep -q '^- \[MAJOR\] R1-1 `acme-api#1` — Falta validar el total (\[review\](https://github.com/r/101))$' "$hr"
   grep -q '^- \[MAJOR\] R1-2 `acme-api#1` `src/total.sh:12` — esto redondea mal con negativos (\[comentario\](https://x/c1))$' "$hr"
-  jq -e 'select(.text | test("@juanperez-gh pidió cambios \\(2 comentario"))' "$RELAY_STATE_DIR"/notify/*.json >/dev/null
+  grep -q '^- \[MAJOR\] R1-3 `acme-api#1` `src/iva.sh:40` — y esto' "$hr"
+  ! grep -q 'bot:v1' "$hr"
+  jq -e 'select(.text | test("@juanperez-gh pidió cambios \\(3 comentario"))' "$RELAY_STATE_DIR"/notify/*.json >/dev/null
   # el fixer responde cada comentario; relay publica la respuesta y vuelve a pedir review
   run_loop
   [ "$(rstate .status)" = waiting-review ]

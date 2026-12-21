@@ -94,10 +94,11 @@ gh_pr_reviews() {
 }
 
 # gh_review_comments <slug> <n> <review-id> → JSON [{path, line, body, url}] (comentarios en el código)
+# Sale de los comentarios del PR filtrados por review: el endpoint por review no trae line.
 gh_review_comments() {
-  _gh api --paginate "repos/$1/pulls/$2/reviews/$3/comments" \
-    --jq '.[] | {path, line: (.line // .original_line), body, url: .html_url}' 2>/dev/null |
-    jq -sc .
+  _gh api --paginate "repos/$1/pulls/$2/comments" \
+    --jq ".[] | select(.pull_request_review_id == $3) | {path, line: (.line // .original_line), body, url: .html_url}" \
+    2>/dev/null | jq -sc .
 }
 
 # Edición de PRs por la API REST: `gh pr edit` falla en gh viejos (≤ 2.4x) desde que GitHub

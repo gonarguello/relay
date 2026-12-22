@@ -243,11 +243,13 @@ _setup_wizard() {
   ws_load "$root"
   _setup_telegram
   _setup_commit "$docs" "$base" "$existed"
+  _setup_agents_note "$root" "$docs_name"
 
   ui_title "✔ Proyecto configurado"
   ui_say "Próximos pasos:"
   ui_say "1. Verificá: relay doctor"
-  ui_say "2. Primer ticket: relay init <TICKET> → escribí la spec → relay dispatch <TICKET>"
+  ui_say "2. Abrí Claude o Codex en $(basename "$root")/ y contale en qué querés trabajar: con la"
+  ui_say "   skill relay arma el ticket y la spec con vos, y lo implementa ahí o en el server."
   relay_log "setup (asistente) $(basename "$root") repos=${repos[*]}"
 }
 
@@ -404,6 +406,44 @@ _setup_telegram() {
 }
 
 # --- commit --------------------------------------------------------------------------------
+
+# _setup_agents_note <raíz> <docs> — AGENTS.md y CLAUDE.md en la raíz del workspace (no es un
+# repo: es por máquina) con un bloque que les dice a los agentes que usen la skill relay.
+# Idempotente: reemplaza el bloque entre marcadores y conserva el resto del archivo.
+RELAY_NOTE_BEGIN='<!-- relay:begin (lo mantiene relay setup) -->'
+RELAY_NOTE_END='<!-- relay:end -->'
+_setup_agents_note() {
+  local root=$1 docs_name=$2 f block tmp
+  if git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then return 0; fi
+  # shellcheck disable=SC2016 # los backticks son markdown
+  block=$(printf '%s\n' "$RELAY_NOTE_BEGIN" \
+    '## relay' '' \
+    "Este workspace usa relay: cada ticket tiene su spec en \`$docs_name/tickets/<TICKET>/spec.md\`," \
+    'se implementa acá o en el server y termina en un PR con review. Cuando el humano quiera' \
+    'trabajar en algo (una idea, un bug, una feature, un ticket) o mover el trabajo entre' \
+    'máquinas, usá la skill `relay`.' \
+    "$RELAY_NOTE_END")
+  if ! grep -qF "$RELAY_NOTE_BEGIN" "$root/AGENTS.md" "$root/CLAUDE.md" 2>/dev/null; then
+    ui_title "Agentes"
+    ui_yesno "¿Agrego una nota en $(basename "$root")/AGENTS.md y CLAUDE.md para que Claude y Codex usen relay ahí?" s || return 0
+  fi
+  for f in "$root/AGENTS.md" "$root/CLAUDE.md"; do
+    tmp=$(mktemp "${TMPDIR:-/tmp}/relay-note.XXXXXX")
+    if [[ -f $f ]] && grep -qF "$RELAY_NOTE_BEGIN" "$f"; then
+      # el bloque por el entorno: el awk de macOS no acepta saltos de línea en -v
+      RELAY_NOTE_BLOCK=$block awk -v b="$RELAY_NOTE_BEGIN" -v e="$RELAY_NOTE_END" '
+        $0 == b { print ENVIRON["RELAY_NOTE_BLOCK"]; skip = 1; next }
+        skip && $0 == e { skip = 0; next }
+        !skip { print }' "$f" >"$tmp"
+    else
+      if [[ -s $f ]]; then { cat "$f"; printf '\n'; } >"$tmp"; fi
+      printf '%s\n' "$block" >>"$tmp"
+    fi
+    if [[ -f $f ]] && cmp -s "$f" "$tmp"; then rm -f "$tmp"; continue; fi
+    mv "$tmp" "$f"
+    log_ok "nota de relay en $(basename "$root")/$(basename "$f")"
+  done
+}
 
 # _setup_commit <docs> <base> <existed> — .relay/ a la rama base de docs (el server lee de
 # origin). Si docs está en otra rama, commitea en un worktree temporal de origin/<base> y no

@@ -41,6 +41,9 @@ origin_conf() { git -C "$WS/acme-docs" fetch -q && git -C "$WS/acme-docs" show "
   # la config sirve: relay la lee
   run "$RELAY" status --no-gh
   [ "$status" -eq 0 ]
+  # nota para los agentes en la raíz del workspace (no es un repo)
+  grep -q 'usá la skill `relay`' "$WS/AGENTS.md"
+  grep -q 'acme-docs/tickets/<TICKET>/spec.md' "$WS/CLAUDE.md"
 
   # de nuevo, Enter a todo: lo existente es el default y no hay nada que commitear
   before=$(git -C "$WS/acme-docs" rev-parse origin/main)
@@ -50,6 +53,33 @@ origin_conf() { git -C "$WS/acme-docs" fetch -q && git -C "$WS/acme-docs" show "
   git -C "$WS/acme-docs" fetch -q
   [ "$(git -C "$WS/acme-docs" rev-parse origin/main)" = "$before" ]
   grep -q '^VALIDATE_STANDARD_api="npm run lint && npm test"' "$WS/acme-docs/.relay/project.conf"
+}
+
+@test "nota de agentes: respeta lo que ya hay en CLAUDE.md, se actualiza sin duplicarse y se puede rechazar" {
+  printf '# Mis reglas\n\nNo tocar prod.\n' >"$WS/CLAUDE.md"
+  cd "$WS"
+  # todos · base · api · web · app · agentes · sin personas · sin tracker · commit · nota: sí
+  run "$RELAY" setup <<<$'\n\n\n\n\n1\n\n3\n\ns\n'
+  [ "$status" -eq 0 ]
+  [ "$(head -1 "$WS/CLAUDE.md")" = "# Mis reglas" ]
+  grep -q 'No tocar prod.' "$WS/CLAUDE.md"
+  grep -q 'usá la skill `relay`' "$WS/CLAUDE.md"
+  # el bloque viejo se reemplaza (no se duplica) y ya no se pregunta
+  sed -i.bak 's/usá la skill `relay`/texto viejo/' "$WS/CLAUDE.md" && rm -f "$WS/CLAUDE.md.bak"
+  run "$RELAY" setup <<<$'\n\n\n\n\n\n\n\n\n\n\n'
+  [ "$status" -eq 0 ]
+  [ "$(grep -c 'relay:begin' "$WS/CLAUDE.md")" -eq 1 ]
+  grep -q 'usá la skill `relay`' "$WS/CLAUDE.md"
+  ! grep -q 'texto viejo' "$WS/CLAUDE.md"
+  grep -q 'No tocar prod.' "$WS/CLAUDE.md"
+}
+
+@test "nota de agentes: no se escribe si el humano dice que no" {
+  cd "$WS"
+  run "$RELAY" setup <<<$'\n\n\n\n\n1\n\n3\n\nn\n'
+  [ "$status" -eq 0 ]
+  [ ! -e "$WS/AGENTS.md" ]
+  [ ! -e "$WS/CLAUDE.md" ]
 }
 
 @test "asistente con docs en otra rama: commitea en la rama base sin tocar el checkout" {

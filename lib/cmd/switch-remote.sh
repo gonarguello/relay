@@ -17,17 +17,20 @@ Pasa el ticket que estás trabajando acá al nodo remoto (REMOTE_MACHINE), sin p
   --agent <a>     agente remoto (default: DEFAULT_AGENT)
   --terminal <t>  terminal del agente local, si relay no la encuentra sola
   --no-agent      no hay agente local: relay escribe el handover con lo objetivo y la nota
+  --self          lo corre el agente de esta sesión, que ya escribió el handover
+                  (relay pack-context --owner remote … --done): no busca ni cierra agentes
 EOF
 }
 
 cmd_switch_remote() {
-  local agent='' term_opt='' no_agent=0 ticket='' note='' have_ticket=0
+  local agent='' term_opt='' no_agent=0 self_opt=0 ticket='' note='' have_ticket=0
   while (($#)); do
     case $1 in
       -h | --help) cmd_switch_remote_usage; return 0 ;;
       --agent) agent=${2:-}; shift 2 || die "falta el valor de --agent" ;;
       --terminal) term_opt=${2:-}; shift 2 || die "falta el valor de --terminal" ;;
       --no-agent) no_agent=1; shift ;;
+      --self) self_opt=1; shift ;;
       -*) die "opción desconocida: $1" ;;
       *)
         if ((!have_ticket)) && [[ -z $ticket ]] && ticket_valid "$1"; then ticket=$1 have_ticket=1
@@ -56,8 +59,12 @@ cmd_switch_remote() {
   [[ -z $active ]] || die "$ticket ya tiene un job en $(remote_machine) ($active)"
   ticket_checkpoint_check
   local term='' self=0
-  if ((!no_agent)); then term=$(local_agent_find "$ticket" "$term_opt"); fi
-  if [[ -n $term && $term == "${HC_TERMINAL_ID:-}" ]]; then
+  if ((self_opt)); then
+    self=1
+    handover_done_since $(($(date +%s) - 3600)) ||
+      die "--self: primero escribí el handover (relay pack-context --owner remote \"nota\", completalo y relay pack-context --owner remote --done)"
+  elif ((!no_agent)); then term=$(local_agent_find "$ticket" "$term_opt"); fi
+  if ((!self)) && [[ -n $term && $term == "${HC_TERMINAL_ID:-}" ]]; then
     # lo está corriendo el propio agente: no puede pedirse el handover a sí mismo
     self=1
     handover_done_since $(($(date +%s) - 3600)) ||

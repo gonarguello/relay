@@ -114,6 +114,9 @@ Es un asistente, como el instalador:
    `relay setup --telegram`.
 7. **Commit y push** de `.relay/` en la rama base de docs, aunque estés parado en otra rama
    (el server lee la config de `origin`).
+8. **Nota para tus agentes:** agrega un bloque en `AGENTS.md` y `CLAUDE.md` de la raíz del
+   workspace para que Claude y Codex sepan que ahí se trabaja con relay (skill `relay`). Lo
+   que ya tengan esos archivos se conserva.
 
 Volver a correrlo es seguro: lo configurado es el default. Sin terminal, o con `--yes`, genera
 la config con lo detectado y no commitea.
@@ -133,16 +136,52 @@ la config con lo detectado y no commitea.
 
 `team.conf`: `alias=usuario_de_github`, una persona por línea (revisores del modo `other`).
 
-## 4. El ciclo de un ticket
+## 4. Trabajar con tu agente
 
-### 4.1 Spec
+Lo habitual es no escribir la spec ni los comandos a mano. Abrí Claude o Codex en la raíz del
+workspace y contale en qué querés trabajar, como siempre:
+
+> Quiero que el listado de órdenes se pueda exportar a Excel.
+
+> Vamos con ACME-12: hay que corregir el redondeo del IVA.
+
+Conversan, exploran el código y planifican con las skills que use tu agente; relay no las
+reemplaza. Cuando hay acuerdo, la skill `relay`:
+
+1. **Arma los tickets.** Uno o varios, según lo que salió. Crea en Jira o Linear los que no
+   existen y actualiza los que ya están (sin borrar lo que escribió otro ni tocar su estado).
+2. **Escribe la spec de cada uno** a partir de lo conversado: corta o larga, con los
+   criterios de aceptación que después audita el review. Te los muestra y la commitea en la
+   rama del ticket.
+3. **Te pregunta dónde se implementa:** ahí mismo con vos, en el server (lo ves en herdr-app
+   y las preguntas te llegan por Telegram) o más adelante.
+4. **Mueve el trabajo** cuando se lo pedís: "pasá esto al server" (escribe el handover y
+   sigue en iris), "traelo" (trae el trabajo del server y sigue en tu sesión), o "esto que
+   venimos haciendo hacelo ticket" (adopta los cambios que ya tenías).
+5. **Abre el PR** solo cuando le das el OK. Pedir el PR es dar la conformidad: el review y el
+   merge siguen solos (§4.5).
+
+Lo que sigue son los comandos que usa la skill por debajo. Sirven igual a mano.
+
+### 4.1 Ticket y spec
 
 ```sh
-relay init ACME-12            # rama feat/ACME-12 en docs con tickets/ACME-12/spec.md
+relay init ACME-12                                   # rama feat/ACME-12 en docs con la plantilla de la spec
+relay init ACME-12 --spec spec.md                    # con la spec ya escrita
+relay init ACME-13 --spec otra.md --no-checkout --push   # sin tocar tus checkouts (para el server o para después)
+relay init ACME-14 --spec spec.md --adopt            # los cambios que ya tenías pasan a la rama del ticket
+relay spec ACME-12 [spec.md]                         # muestra la spec o la reemplaza (y pushea si ya estaba en origin)
+relay branch ACME-12 [repo…]                         # trabajarlo acá: docs y los repos indicados en la rama del ticket
 ```
 
-Escribí la spec (contexto, alcance, criterios de aceptación verificables) y commiteala en la
-rama del ticket. Es lo que el agente implementa y lo que el review controla.
+La spec (contexto, alcance, criterios de aceptación verificables) es lo que el agente
+implementa y lo que el review controla.
+
+### 4.1.1 Implementar en tu máquina
+
+Con docs en la rama del ticket (`relay init` sin `--no-checkout`, o `relay branch ACME-12`),
+`relay branch ACME-12 api` antes de tocar cada repo. Al terminar, `relay finish ok "resumen"`
+desde la raíz del workspace valida los repos que cambiaste y pushea.
 
 ### 4.2 Implementar en el server
 
@@ -175,6 +214,10 @@ relay switch-local ACME-12 "sigo yo desde acá"   # el agente del server escribe
 relay switch-remote ACME-12 "terminá los tests"  # al revés: tu agente local escribe el handover y sigue el server
 relay resume ACME-12                              # abre un agente que retoma desde spec y handover
 ```
+
+Desde una sesión con la skill `relay`, el propio agente escribe el handover
+(`relay pack-context --owner remote`) y corre `relay switch-remote ACME-12 --self`; para
+traerlo, `relay switch-local ACME-12 --no-agent` y sigue en la misma sesión.
 
 Lo que no estaba commiteado viaja por `origin/relay-wip/<T>` y se aplica del otro lado sin
 commitear.

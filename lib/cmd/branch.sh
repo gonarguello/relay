@@ -1,15 +1,17 @@
 # shellcheck shell=bash
-# relay branch <TICKET> <repo…> — crea (o trae) la rama del ticket en repos de código.
+# relay branch <TICKET> [repo…] — pone docs (y los repos indicados) en la rama del ticket.
 
 cmd_branch_usage() {
   cat <<'EOF'
-Uso: relay branch <TICKET> <repo…>
+Uso: relay branch <TICKET> [repo…]
 
-Crea la rama del ticket en los repos indicados, con el mismo tipo que tiene en docs
-(feat/fix/…). Si la rama ya existe en origin, la trae. Valida todo antes de modificar
-nada. No pushea.
+Para trabajar el ticket acá: pasa docs a la rama del ticket (si no está) y crea la rama
+en los repos indicados, con el mismo tipo que tiene en docs (feat/fix/…). Si la rama ya
+existe en origin, la trae. Valida todo antes de modificar nada. No pushea.
 
-Ejemplo: relay branch ACME-12 api web
+Ejemplos:
+  relay branch ACME-12          retomar acá un ticket creado con --no-checkout o en otra máquina
+  relay branch ACME-12 api web  sumar repos al ticket
 EOF
 }
 
@@ -25,7 +27,7 @@ cmd_branch() {
         ;;
     esac
   done
-  if [[ -z $ticket || ${#args[@]} -eq 0 ]]; then
+  if [[ -z $ticket ]]; then
     cmd_branch_usage >&2
     exit 2
   fi
@@ -42,8 +44,10 @@ cmd_branch() {
   branch=$(ticket_branch_in_repo "$WS_DOCS" "$ticket") ||
     die "$ticket no tiene rama en $WS_DOCS_NAME; empezá con: relay init $ticket"
 
-  for name in "${repos[@]}"; do
-    dir=$WS_ROOT/$name
+  local -a dirs=()
+  if [[ $(git_current_branch "$WS_DOCS") != "$branch" ]]; then dirs+=("$WS_DOCS"); fi
+  dirs+=("${repos[@]/#/$WS_ROOT/}")
+  for dir in "${dirs[@]}"; do
     git_require_repo "$dir"
     if [[ $(git_current_branch "$dir") != "$branch" ]]; then git_require_clean "$dir"; fi
   done
@@ -51,8 +55,9 @@ cmd_branch() {
     git_fetch_or_die "$WS_ROOT/$name"
   done
 
-  for name in "${repos[@]}"; do
-    git_switch_ticket_branch "$WS_ROOT/$name" "$branch"
+  for dir in "${dirs[@]}"; do
+    git_switch_ticket_branch "$dir" "$branch"
   done
+  if ((${#dirs[@]} == 0)); then log_ok "$WS_DOCS_NAME ya está en $branch"; fi
   relay_log "branch $ticket branch=$branch repos=${repos[*]}"
 }

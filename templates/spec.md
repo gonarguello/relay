@@ -9,7 +9,7 @@ created: {{DATE}}
 
 # {{TICKET}} — <título>
 
-> Completar con la skill `relay-spec`: lee el ticket del tracker y entrevista al humano.
+> La escribe el agente con la skill `relay`, a partir de lo que se conversó con el humano.
 > Esta spec es la fuente de verdad para implementar y para el review adversario.
 
 ## Contexto

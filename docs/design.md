@@ -1,6 +1,6 @@
 # relay — Documento de diseño
 
-> Estado: v1.0 · 2026-12-21 · F0–F7 completadas (F7: doctor, gc, recuperación de jobs colgados, /dispatch y /sync, guía de uso en `docs/usage.md`); F8 (economía) propuesta — ver §7, §10.15, §19
+> Estado: v1.1 · 2026-12-21 · F0–F7 completadas (F7: doctor, gc, recuperación de jobs colgados, /dispatch y /sync, guía de uso en `docs/usage.md`); F9 (flujo interactivo con la skill `relay`, D13) en curso; F8 (economía) propuesta — ver §7, §10.15, §19
 > Alcance: spec de implementación. Lo que acá no está definido no se implementa sin actualizar este documento.
 
 ## 1. Objetivo
@@ -33,6 +33,7 @@
 | D10 | Los proyectos existentes se normalizan aparte; relay no se adapta a convenciones legacy. |
 | D12 | **El ticket es del workspace, no de un repo.** `dispatch` no recibe repo: el agente trabaja en un directorio del ticket con un worktree por repo, decide cuáles toca y `relay finish` pushea solo los que tienen commits (opción A, implícita). La decisión queda en `spec.md` → "Repos afectados". |
 | D11 | **Agnóstico al modelo/agente** vía adaptadores. v1 soporta Claude Code y Codex CLI; otros se agregan con un adaptador nuevo sin tocar el core. |
+| D13 | **El trabajo empieza en una sesión interactiva**, no en una spec escrita a mano. El dev le cuenta al agente en qué quiere trabajar (una idea o un ticket); de la conversación salen uno o más tickets (creados o actualizados en el tracker) y sus specs. La skill `relay` conduce las transiciones (crear tickets, implementar acá o en el server, mover el trabajo, abrir el PR) usando los comandos como API. relay es un marco: no reemplaza las skills del agente para planificar, investigar, debuggear o testear, y no impone el largo de la spec (§15). |
 
 ## 3. Topología
 
@@ -97,8 +98,8 @@ relay/
 │   ├── review.sh        # formato de review/fix, veredicto, estado del loop
 │   └── loop.sh          # review loop en el nodo remoto: después de cada job, need-input, merge
 ├── agents/              # adaptadores: claude.sh, codex.sh (§8.0)
-├── skills/              # relay-protocol, relay-spec, relay-handover, adversarial-review,
-│                        # pr-resolve-comments, followup-tickets
+├── skills/              # relay (sesión interactiva), relay-protocol, relay-handover,
+│                        # adversarial-review, pr-resolve-comments, followup-tickets
 ├── templates/
 │   ├── spec.md · handover.md · question.md · answer.md · review-comment.md
 │   ├── project.conf · team.conf · machine.conf
@@ -360,12 +361,21 @@ Todos aceptan `-h`. Salida humana a stderr (`✔ ✖ ⚠ →`), datos a stdout. 
 ### 10.0 `relay setup [--docs <dir>] [--yes] [--force] [--telegram]` — Local
 En la raíz de un workspace, con una terminal, es un asistente: repos del proyecto (los git hermanos del único `*-docs`; el alias `[a-z0-9_]` no se pregunta: se conserva el configurado o es el nombre sin `<x>-`, y solo nombra claves como `VALIDATE_STANDARD_<alias>`, porque el agente decide qué repos toca), rama base (default `origin/HEAD`), `VALIDATE_STANDARD_<alias>` sugerido por repo (`package.json` lint/typecheck/test con su gestor según el lockfile, `Makefile` check/test, `go.mod`, `Cargo.toml`, `pyproject.toml`, `Gemfile`+`spec/`, `composer.json`), `START_CMD`, `REVIEW_MODE` y revisores (`team.conf`, validados con `gh api users/<u>`), tracker (Jira/Linear: `TRACKER_PROJECT`, `TRACKER_URL_TEMPLATE`, `TRACKER_DONE_STATUS`), grupo de Telegram y commit+push de `.relay/` en la rama base de docs (si el checkout está en otra rama, vía un worktree temporal de `origin/<base>`, sin tocarlo). La config existente (árbol u origin) da los defaults; las claves se escriben con `config_file_set` (reemplaza en el lugar, conserva el resto y los comentarios). Sin terminal o con `--yes`: genera con lo detectado, no commitea y no pisa sin `--force`. `--telegram`: solo el paso del grupo.
 
+**Nota para los agentes (F9):** al final del asistente, si la raíz del workspace no está dentro de un repo git, ofrece escribir en `<ws>/AGENTS.md` y `<ws>/CLAUDE.md` (por máquina) un bloque entre `<!-- relay:begin … -->` y `<!-- relay:end -->` que dice que el workspace usa relay y que usen la skill `relay`. Si el bloque ya está, lo actualiza sin preguntar y conserva el resto del archivo.
+
 **Grupo de Telegram:** `relay-worker tg-pair <ws>` (en el nodo del bot, vía `hc exec` desde local) escribe `bot/pair.json` con un código de 4 dígitos que vence en 10 min; el humano agrega el bot al grupo y manda `/vincular@<bot> <código>` (con privacy mode el bot recibe comandos dirigidos a él). El bot, antes de descartar chats desconocidos, acepta ese comando solo del dueño (`TELEGRAM_CHAT_ID`) y con el código vigente: escribe `TELEGRAM_CHAT_<ws>` en `machine.conf` y marca el vínculo `done`; `relay setup` lo ve con `tg-pair-status`. Los dos loops del bot recargan `machine.conf` cuando cambia su mtime.
 
-### 10.1 `relay init <TICKET> [repo…] [--type feat|fix]` — Local
-Valida todo antes de modificar nada (repos limpios, fetch, el ticket no tiene rama en ningún repo, `tickets/<T>` no existe en la base) → base actualizada por ff → rama `<tipo>/<T>` en docs → `tickets/<T>/spec.md` desde plantilla (override por proyecto en `<x>-docs/.relay/templates/`) y commit `docs(<T>): spec inicial` → misma rama en los repos indicados. No pushea. Sugiere completar la spec con la skill `relay-spec`.
+### 10.1 `relay init <TICKET> [repo…] [--type feat|fix] [--spec <archivo|->] [--no-checkout|--adopt] [--push]` — Local
+Valida todo antes de modificar nada (repos limpios, fetch, el ticket no tiene rama en ningún repo, `tickets/<T>` no existe en la base) → base actualizada por ff → rama `<tipo>/<T>` en docs → `tickets/<T>/spec.md` desde plantilla (override por proyecto en `<x>-docs/.relay/templates/`) y commit `docs(<T>): spec inicial` → misma rama en los repos indicados. No pushea salvo `--push`.
 
-`relay branch <T> <repo…>` crea la rama del ticket en repos adicionales.
+- `--spec`: la spec que escribió el agente con el humano (archivo o stdin). Se descarta su frontmatter y se usa el de la plantilla; commit `docs(<T>): spec`. Avisa si falta el H1 (título del PR). También reemplaza la spec de un ticket de seguimiento que ya estaba en la base.
+- `--no-checkout`: no toca ningún checkout ni exige docs limpio: la rama nace de `origin/<base>` (sin upstream) y la spec se commitea en un worktree temporal de docs que se borra al terminar. No admite repos ni `--adopt` (el agente decide los repos cuando lo implementa). Para tickets que se despachan o quedan para después, y para crear varios tickets seguidos.
+- `--adopt`: el trabajo en curso es del ticket. Repos de código con cambios sin commitear, o en la base con commits que no están en `origin/<base>`, pasan a la rama del ticket con `checkout -b` (los cambios viajan sin commitear); si tenían commits locales en la base, la base vuelve a `origin/<base>` (esos commits quedan en la rama del ticket). Desde otra rama que no es de ticket también se adopta (la rama parte de ahí, con aviso); con trabajo en la rama de otro ticket, falla sin tocar nada. Docs tiene que estar limpio (queda en la rama del ticket).
+- `--push`: pushea la rama de docs (habilita `/dispatch` desde Telegram, que busca la rama en origin).
+
+`relay branch <T> [repo…]` pone docs en la rama del ticket si no está (exige docs limpio; trae la rama de origin si hace falta) y crea o trae la rama en los repos indicados. Sin repos sirve para retomar acá un ticket creado con `--no-checkout` o en otra máquina.
+
+`relay spec <T> [<archivo>|-]`: sin archivo imprime la spec (rama local u origin). Con archivo reemplaza el cuerpo y conserva el frontmatter: si docs está en la rama del ticket commitea ahí (solo ese archivo); si no, en un worktree temporal. Antes trae la rama de origin por fast-forward (diverged → error). Si la rama ya estaba en origin, pushea. Commit `docs(<T>): actualiza la spec`; sin cambios no commitea.
 
 ### 10.2 `relay sync` — Local y remoto
 Por repo: `fetch --all --prune`; si está en `BASE_BRANCH` y limpio → `merge --ff-only`; `worktree prune` + limpieza de worktrees mergeados; listado de ramas `feat/*|fix/*` con ahead/behind, PR y labels.
@@ -422,6 +432,8 @@ Tras `implement ok`: notificación "listo para probar". **No** abre PR.
 4. Checkpoint WIP (§11) + push de docs.
 5. `hc exec --on iris relay-worker enqueue resume ticket=… restore=1` → restaura el WIP y abre el agente con el prompt `resume`.
 6. Cierra el agente local.
+
+`--self` (F9): lo corre el agente de la sesión interactiva (skill `relay`) fuera de herdr, o donde relay no lo identifique por `HC_TERMINAL_ID`. Exige un handover marcado en la última hora (`relay pack-context --owner remote … --done`), no busca ni cierra agentes y sigue igual (app, checkpoint, `resume` remoto). La sesión no debe seguir con el ticket.
 
 ### 10.8 `relay switch-local ["nota"]` — Mac
 1. `hc send --wait iris/<t> "Usá la skill relay-handover. Nota: <nota>"` (`owner: local`).
@@ -611,7 +623,7 @@ Una sola fuente en `relay/skills/` (formato `SKILL.md`, común a ambos agentes);
 | Skill | Uso | Contrato |
 |---|---|---|
 | `relay-protocol` | Siempre | No adivinar negocio: pregunta nativa si el agente la tiene y hay opciones, si no `relay-ask`, y terminar el turno. Ante `prompt park`: question.md + WIP + `relay finish parked`. Commits atómicos con `<T>`. Nunca abrir PR. Terminar con `relay finish`. No tocar `.env`. Respetar `VALIDATION_LEVEL`. |
-| `relay-spec` | Fase 1, local | Lee el ticket del tracker (MCP), entrevista al humano, escribe `spec.md`: Contexto · Alcance · Fuera de alcance · Criterios de aceptación verificables · Repos afectados · Notas UX/prototipo. |
+| `relay` | Sesión interactiva con el dev (local) | D13. Marco, no metodología: entender (con las skills propias del agente) → tickets en el tracker (crea los que faltan, actualiza los existentes sin borrar aportes ajenos ni tocar estado o responsable) y spec por ticket (`relay init --spec`, mínimo título, Contexto, Alcance y Criterios de aceptación) → dónde se implementa (acá con `relay branch` + `relay finish`, en el server con `dispatch`, o después con `--no-checkout --push`) → mover el trabajo (`init --adopt`, `pack-context --owner remote` + `switch-remote --self`, `switch-local --no-agent`) → `relay pr` solo con OK explícito. Reemplaza a la `relay-spec` prevista. |
 | `relay-handover` | `switch-*` | Llama `relay pack-context` y redacta `handover.md`: Trabajo completado · Decisiones técnicas (con porqué) · Estado WIP · Problemas abiertos · **Immediate Next Steps**. ~150 líneas máx. |
 | `adversarial-review` | Reviewer self | Diff vs `spec.md` (criterio por criterio), validación, bugs, regresiones. Formato §13.1. BLOCKER = rompe algo o contradice la spec sin salida sin el humano; MAJOR = criterio incumplido o bug real; MINOR = calidad/consistencia. |
 | `pr-resolve-comments` | Fixer | Último review (marcador relay o comentarios humanos) → corrige MAJOR/MINOR → valida → push → responde `<!-- relay-fix -->`. No toca BLOCKERs. |
@@ -670,6 +682,7 @@ iris: 15 GB RAM, 4 cores. `MAX_WORKERS=2` por defecto; review y fix ocupan slot.
 | F5 | `relay pr`, loop self, `adversarial-review`, `pr-resolve-comments`, `followup-tickets`, `merge()`, need-input | PR de prueba recorre LGTM, MINOR→tickets, MAJOR→need-input · ✔ 2026-12-19 · 123 tests (gh falso, loop completo con agente falso por rol) + E2E real con GitHub (§19.4) |
 | F6 | Modo other + `relay-poll.timer` | Review humano real dispara fix y merge · ✔ 2026-12-21 · 129 tests (reviews de personas en el gh falso) + E2E real con un revisor del equipo (§19.6) |
 | F7 | Hardening: `relay gc` (rotación y retención), `relay doctor`, recuperación de jobs colgados, `/dispatch` y `/sync` en el bot, guía de uso (`docs/usage.md`) | `relay doctor --remote` sin problemas en Mac e iris; un job sin worker se cierra solo; gc limpia el estado sin tocar lo vivo · ✔ 2026-12-21 · 139 tests |
+| F9 | Flujo interactivo (D13): skill `relay`; `init --spec/--no-checkout/--adopt/--push`, `relay spec`, `branch` sin repos, `switch-remote --self`, nota de agentes en `relay setup` | Desde una sesión de Claude en un workspace real: idea → ticket en Jira + spec → implementación local o en iris → PR, sin que el dev escriba comandos ni la spec a mano |
 | F8 | Economía: costo por job, niveles de modelo/esfuerzo, cascada, experimento de índice de código (§19.5) | Cada job registra tokens, costo y nivel; un ticket marcado `effort: low` corre con el nivel barato y escala solo si el review encuentra MAJOR o el fix falla |
 
 ## 19.1 Aprendizajes de F2 (E2E real)

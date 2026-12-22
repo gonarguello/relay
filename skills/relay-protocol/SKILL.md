@@ -1,6 +1,6 @@
 ---
 name: relay-protocol
-description: Reglas de trabajo para un agente que implementa un ticket dentro de relay (spec.md en docs, un directorio por ticket con un worktree por repo, preguntas al humano con relay-ask y cierre con `relay finish`). Usar siempre que el prompt pida esta skill o mencione relay, RELAY_TICKET o `relay finish`.
+description: Reglas de trabajo para un agente que implementa un ticket dentro de relay (spec.md en docs, un directorio por ticket con un worktree por repo, preguntas al humano con relay-ask y cierre con `relay finish`). Usar cuando el prompt de relay pida esta skill o mencione RELAY_TICKET o `relay finish` (un agente lanzado por relay). En una sesión interactiva con el humano, la skill es `relay`.
 ---
 
 # Protocolo de relay

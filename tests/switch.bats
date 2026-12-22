@@ -166,6 +166,30 @@ local_work() {
   [[ $h == *"?? wip.txt"* ]]
 }
 
+@test "switch-remote --self: la sesión interactiva ya escribió el handover; no busca ni cierra agentes" {
+  local_work
+  # un agente cualquiera en el workspace: --self no lo toca
+  "$RELAY_HC_BIN" run --bg --name otro --cwd "$WS" -- env FAKE_AGENT_MODE=work claude >/dev/null
+  run "$RELAY" switch-remote ACME-1 --self "seguí vos"
+  [ "$status" -ne 0 ]
+  [[ $output == *"primero escribí el handover"* ]]
+  ! remote_has_branch acme-api relay-wip/ACME-1
+  "$RELAY" pack-context --owner remote "seguí vos" >/dev/null
+  h=$WS/acme-docs/tickets/ACME-1/handover.md
+  printf '# ACME-1\n\n## Immediate Next Steps\n\n1. Terminar wip.txt con la sesión\n' >"$h"
+  "$RELAY" pack-context --owner remote --done 2>/dev/null
+  run "$RELAY" switch-remote ACME-1 --self "seguí vos"
+  [ "$status" -eq 0 ]
+  [[ $output == *"uso el handover que escribiste"* ]]
+  [[ $output == *"cerrala"* ]]
+  ! grep -q '^kill ' "$FAKE_HC_DIR/calls.log"
+  h=$(show acme-docs feat/ACME-1 tickets/ACME-1/handover.md)
+  [[ $h == *"owner: remote"* && $h == *"Terminar wip.txt con la sesión"* ]]
+  [[ $h != *"Escrita por relay sin el agente"* ]]
+  [ "$(show acme-api relay-wip/ACME-1 wip.txt)" = "a medio hacer" ]
+  ls "$RELAY_STATE_DIR"/queue/pending/*.job >/dev/null
+}
+
 @test "switch-remote rechaza: job remoto en curso, rama divergida, docs fuera de la rama" {
   local_work
   remote "$W" enqueue implement TICKET=ACME-1 WORKSPACE=acme BRANCH=feat/ACME-1 >/dev/null

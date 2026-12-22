@@ -53,10 +53,14 @@ relay — tickets entre tu máquina, el server remoto y los agentes
 
 Uso: relay <comando> [opciones]   (relay <comando> -h para el detalle)
 
+Lo habitual es no usar los comandos a mano: abrí Claude o Codex en el workspace y contale
+en qué querés trabajar; con la skill relay corre lo que haga falta en cada paso.
+
 Workspace
   setup                       configura el workspace actual (<x>-docs/.relay/)
-  init <TICKET> [repo…]       rama en docs + tickets/<TICKET>/spec.md (+ ramas en repos)
-  branch <TICKET> <repo…>     crea la rama del ticket en repos adicionales
+  init <TICKET> [repo…]       rama en docs + tickets/<TICKET>/spec.md (--spec, --no-checkout, --adopt)
+  spec <TICKET> [archivo]     muestra o reemplaza la spec del ticket
+  branch <TICKET> [repo…]     pone docs y los repos indicados en la rama del ticket
   sync                        fetch, actualiza la base, limpia worktrees, lista ramas activas
   status [--remote]           estado de repos y tickets (y la cola del nodo remoto)
 

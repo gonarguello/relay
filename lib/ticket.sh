@@ -117,3 +117,58 @@ ticket_extra_docs() {
   done
   printf '%s' "$out"
 }
+
+# --- spec.md -------------------------------------------------------------------------------
+
+# spec_body ← stdin: el texto sin el frontmatter inicial (si lo tiene).
+spec_body() {
+  awk 'NR == 1 && $0 == "---" { fm = 1; next } fm && $0 == "---" { fm = 0; next } !fm { print }'
+}
+
+# spec_frontmatter ← stdin: solo el frontmatter inicial, con sus `---` (vacío si no tiene).
+spec_frontmatter() {
+  awk 'NR == 1 && $0 != "---" { exit } { print } NR > 1 && $0 == "---" { exit }'
+}
+
+# spec_read_source <archivo|-> → el texto de la spec que escribió el agente o el humano.
+spec_read_source() {
+  local src=$1 text
+  if [[ $src == - ]]; then
+    text=$(cat)
+  else
+    [[ -f $src ]] || die "no existe el archivo de la spec: $src"
+    text=$(<"$src")
+  fi
+  [[ -n ${text//[[:space:]]/} ]] || die "la spec está vacía"
+  printf '%s\n' "$text"
+}
+
+# spec_compose <frontmatter> <cuerpo> → spec completa
+spec_compose() {
+  local fm=$1 body=$2
+  if [[ -n $fm ]]; then printf '%s\n\n' "$fm"; fi
+  # sin líneas en blanco al principio del cuerpo
+  printf '%s\n' "$body" | awk 'NF { p = 1 } p'
+}
+
+# spec_title_check <cuerpo> — avisa si falta el H1 (`relay pr` lo usa de título del PR).
+spec_title_check() {
+  grep -q '^# ' <<<"$1" || log_warn "la spec no tiene título (# <TICKET> — …): relay pr lo usa como título del PR"
+}
+
+# docs_worktree_commit <docs> <rama> <ruta-relativa> <contenido> <mensaje> — escribe y commitea
+# un archivo en <rama> de docs sin tocar su checkout (worktree temporal). La rama tiene que
+# existir localmente y no estar en otro worktree.
+docs_worktree_commit() {
+  local docs=$1 branch=$2 rel=$3 content=$4 msg=$5 wt rc=0
+  wt=$(mktemp -d "${TMPDIR:-/tmp}/relay-docs-wt.XXXXXX")
+  rmdir "$wt"
+  g "$docs" worktree add -q "$wt" "$branch" 2>/dev/null ||
+    die "no pude abrir $branch de $(basename "$docs") en un worktree temporal (¿está en otro worktree?)"
+  mkdir -p "$(dirname "$wt/$rel")"
+  printf '%s\n' "$content" >"$wt/$rel"
+  g "$wt" add -- "$rel" || rc=1
+  if ((!rc)) && ! g "$wt" diff --cached --quiet; then g "$wt" commit -q -m "$msg" || rc=1; fi
+  g "$docs" worktree remove --force "$wt" || true
+  ((!rc)) || die "no pude commitear $rel en $branch de $(basename "$docs")"
+}
